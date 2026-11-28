@@ -2,15 +2,17 @@
 (() => {
   if (window.top !== window) return;
 
-  const SRC_IN = 'xmf-content';
-  const SRC_OUT = 'xmf-page';
+  const SRC_IN = 'x-follow-list-content';
+  const SRC_OUT = 'x-follow-list-page';
+  const OPEN_PARAM = 'x_follow_list_open';
+  const AUTO_SCAN_KEY = 'x_follow_list_autoscan';
   const DELAY_MIN = 3000; // 批量取关间隔（毫秒），别调太小，避免被 X 风控
   const DELAY_MAX = 7000;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   // 兜底取关的后台标签页：自动点“正在关注 → 取消关注”
-  const autoId = new URLSearchParams(location.search).get('xmf_unfollow');
+  const autoId = new URLSearchParams(location.search).get('x_follow_list_unfollow');
   if (autoId) {
     autoUnfollow(autoId);
     return;
@@ -113,8 +115,13 @@
     );
   }
   function fixZeroCounts(st) {
-    for (const list of [st.nonFollowback, Object.values(st.unfollowers)])
-      if (list.length >= 5 && list.every((u) => !u.followers)) list.forEach((u) => (u.followers = null));
+    for (const list of [st.nonFollowback, Object.values(st.unfollowers)]) {
+      if (list.length < 5 || list.some((u) => u.followers > 0)) continue;
+      // 旧记录可能用 0 表示缺失。带简介字段的扫描记录会用 null 表示缺失。
+      for (const u of list) {
+        if (u.followers === 0 && u.bio === undefined) u.followers = null;
+      }
+    }
     return st;
   }
   const save = () => chrome.storage.local.set({ [skey()]: S.st });
@@ -124,7 +131,7 @@
     st: null,
     tab: 'unf',
     kind: 'real',
-    onlyBlue: true,
+    onlyBlue: { unf: true, nfb: false },
     q: '',
     sel: new Set(),
     rowStatus: {},
@@ -139,7 +146,7 @@
 
   const root = h(
     'div',
-    { id: 'xmf-root' },
+    { id: 'x-follow-list-root' },
     ref(
       'panel',
       h(
@@ -148,7 +155,7 @@
         h(
           'div',
           { class: 'xmf-head' },
-          h('div', null, h('div', { class: 'xmf-title' }, '互关检测助手'), ref('sub', h('div', { class: 'xmf-sub' }))),
+          h('div', null, h('div', { class: 'xmf-title' }, 'X 关注清单'), ref('sub', h('div', { class: 'xmf-sub' }))),
           h('button', { class: 'xmf-x', title: '关闭', onclick: () => togglePanel(false) }, '×')
         ),
         h(
@@ -202,7 +209,7 @@
                 type: 'checkbox',
                 checked: true,
                 onchange: (e) => {
-                  S.onlyBlue = e.target.checked;
+                  S.onlyBlue[S.tab] = e.target.checked;
                   resetPaging();
                   render();
                 },
@@ -221,6 +228,23 @@
           })
         ),
         ref('hint', h('div', { class: 'xmf-hint' })),
+        ref(
+          'quickSelect',
+          h(
+            'div',
+            { class: 'xmf-quick-select', hidden: true },
+            h('span', null, '粉丝数从少到多'),
+            [30, 50].map((limit) => h(
+              'button',
+              {
+                class: 'xmf-btn sm',
+                title: '在当前筛选结果中勾选，跳过粉丝数未知的账号',
+                onclick: () => selectSmallAccounts(limit),
+              },
+              `选前 ${limit} 人`
+            ))
+          )
+        ),
         ref('list', h('div', { class: 'xmf-list' })),
         h(
           'div',
@@ -255,7 +279,7 @@
     const icon = svg(
       'svg',
       { class: 'xmf-ico', viewBox: '0 0 24 24', width: '22', height: '22', 'aria-hidden': 'true' },
-      svg('path', { d: 'M4 8h13m0 0-3.5-3.5M17 8l-3.5 3.5M20 16H7m0 0 3.5-3.5M7 16l3.5 3.5' })
+      svg('path', { d: 'm3 12 4 4 6-8m3 2h5m-7 6h7' })
     );
     R.ringFg = svg('circle', { class: 'xmf-ring-fg', cx: '28', cy: '28', r: String(RING_R) });
     const ring = svg(
@@ -268,8 +292,8 @@
     R.ringFg.style.strokeDashoffset = RING_C;
     R.fabPct = h('span', { class: 'xmf-fab-pct' });
     R.fabBadge = h('span', { class: 'xmf-fab-badge', hidden: true });
-    R.fabTip = h('span', { class: 'xmf-fab-tip' }, '互关检测助手');
-    R.fab = h('button', { class: 'xmf-fab', 'aria-label': '互关检测助手 for X' }, ring, icon, R.fabPct);
+    R.fabTip = h('span', { class: 'xmf-fab-tip' }, 'X 关注清单');
+    R.fab = h('button', { class: 'xmf-fab', 'aria-label': '打开 X 关注清单' }, ring, icon, R.fabPct);
     R.dock = h('div', { class: 'xmf-dock' }, R.fabTip, R.fab, R.fabBadge);
     bindDrag();
     return R.dock;
@@ -329,7 +353,7 @@
     const n = Object.values(S.st.unfollowers).filter((u) => !S.st.ignored[u.id] && isReal(u)).length;
     R.fabBadge.hidden = !n || S.scanning;
     R.fabBadge.textContent = n > 99 ? '99+' : String(n);
-    R.fabTip.textContent = S.scanning ? '扫描中…' : n ? `${n} 个人取关了你` : '互关检测助手';
+    R.fabTip.textContent = S.scanning ? '扫描中…' : n ? `${n} 个人取关了你` : 'X 关注清单';
   }
 
   // 扫描时：按钮外圈显示进度，中间显示百分比
@@ -428,7 +452,7 @@
   function baseList(tab) {
     const st = S.st;
     const src = tab === 'unf' ? Object.values(st.unfollowers) : st.nonFollowback;
-    return src.filter((u) => !st.ignored[u.id] && (!S.onlyBlue || u.blue));
+    return src.filter((u) => !st.ignored[u.id] && (!S.onlyBlue[tab] || u.blue));
   }
 
   function currentList() {
@@ -440,7 +464,7 @@
       );
     return S.tab === 'unf'
       ? list.sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
-      : list.sort((a, b) => (b.followers || 0) - (a.followers || 0));
+      : list.sort((a, b) => (a.followers ?? Number.MAX_SAFE_INTEGER) - (b.followers ?? Number.MAX_SAFE_INTEGER));
   }
 
   // 列表只渲染前 PAGE 行，点“显示更多”再加，避免几千行一起渲染吃内存
@@ -467,6 +491,8 @@
     R.cOdd.textContent = unfAll.length - realN;
     R.kinds.hidden = S.tab !== 'unf';
     R.cNfb.textContent = baseList('nfb').length;
+    R.blue.checked = S.onlyBlue[S.tab];
+    R.quickSelect.hidden = S.tab !== 'nfb';
 
     let hint = '';
     if (S.tab === 'unf') {
@@ -478,7 +504,7 @@
           '这些账号曾经和你互关，现在不再关注你，但不是主动取关：「账号受限」是被 X 限制了（主页显示「此账号暂时受限」），「关注数为 0」是对方清空了全部关注，通常也是账号出了问题。账号恢复后可能会重新关注你，一般不用急着取关。';
     } else {
       const all = st.nonFollowback.filter((u) => !st.ignored[u.id]);
-      hint = `你关注了、但目前没有关注你的账号（包括从来没回关的）：共 ${all.length} 个，其中蓝V ${all.filter((u) => u.blue).length} 个。${S.onlyBlue ? '当前只显示蓝V，取消勾选“仅蓝V”可看全部。' : ''}`;
+      hint = `你关注了、但目前没有关注你的账号（包括从来没回关的）：共 ${all.length} 个，其中蓝V ${all.filter((u) => u.blue).length} 个。${S.onlyBlue.nfb ? '当前只显示蓝V，取消勾选“仅蓝V”可看全部。' : ''}`;
     }
     if (st.lastScanAt) hint += ' 结果已保存，打开面板就能看，不用每次都重新扫描。';
     if (st.lastCount && st.unknown > st.lastCount * 0.5)
@@ -518,9 +544,11 @@
   }
 
   function updateFoot() {
-    const n = (S.list || []).length;
+    const list = S.list || [];
     R.selN.textContent = S.sel.size ? `已选 ${S.sel.size}` : '';
-    R.all.checked = n > 0 && S.sel.size === n;
+    R.all.checked = list.length > 0 && S.sel.size === list.length;
+    const disabled = S.bulk || S.scanning || !list.some((u) => Number.isFinite(u.followers));
+    for (const button of R.quickSelect.querySelectorAll('button')) button.disabled = disabled;
   }
 
   function metaText(u) {
@@ -741,8 +769,17 @@
   R.list.addEventListener('scroll', () => hideCard(true), { passive: true });
 
   function selectAll(on) {
-    S.sel.clear();
-    if (on) (S.list || currentList()).forEach((u) => S.sel.add(u.id));
+    selectUsers(on ? S.list || currentList() : []);
+  }
+
+  function selectSmallAccounts(limit) {
+    const users = currentList().filter((u) => Number.isFinite(u.followers)).slice(0, limit);
+    R.list.scrollTop = 0;
+    selectUsers(users);
+  }
+
+  function selectUsers(users) {
+    S.sel = new Set(users.map((u) => u.id));
     render();
   }
 
@@ -805,6 +842,7 @@
     R.stopBtn.textContent = '停止扫描';
     R.pwrap.hidden = !on;
     root.classList.toggle('xmf-busy', on);
+    updateFoot();
     clearInterval(SC.timer);
     if (on) SC.timer = setInterval(drawProgress, 1000);
     else setFabProgress(null, null);
@@ -828,7 +866,7 @@
     if (token !== SC.token) return; // 已经被强制停止，结果作废
     setScanningUI(false);
     if (r.needScroll) {
-      sessionStorage.setItem('xmf_autoscan', '1');
+      sessionStorage.setItem(AUTO_SCAN_KEY, '1');
       setProg('快速模式不可用（' + (r.fastErr || '未知原因') + '），正在打开关注页改用滚动读取…');
       setTimeout(() => (location.href = target), 800);
       return;
@@ -967,6 +1005,7 @@
     S.bulk = true;
     S.stopBulk = false;
     R.bulkBtn.textContent = '停止取关';
+    updateFoot();
     let ok = 0;
     let fail = 0;
     for (let i = 0; i < list.length && !S.stopBulk; i++) {
@@ -1015,35 +1054,31 @@
     if (!viewerId) return; // 未登录
     S.st = fixZeroCounts(await load());
 
-    // 开关：点浏览器工具栏上的插件图标切换，关闭时页面上不显示任何东西
-    const setEnabled = (on, openPanel) => {
-      if (on) {
-        if (!root.isConnected) {
-          document.body.append(root);
-          applyTheme();
-          chrome.storage.local.get('xmf_dock_y').then(({ xmf_dock_y }) =>
-            placeDock(typeof xmf_dock_y === 'number' ? xmf_dock_y * window.innerHeight : null)
-          );
-          updateBadge();
-        }
-        if (openPanel) togglePanel(true);
-      } else {
-        if (S.scanning) stopScan();
-        if (S.bulk) S.stopBulk = true;
-        togglePanel(false);
-        root.remove();
+    const openPanel = () => {
+      if (!root.isConnected) {
+        document.body.append(root);
+        chrome.storage.local.get('xmf_dock_y').then(({ xmf_dock_y }) =>
+          placeDock(typeof xmf_dock_y === 'number' ? xmf_dock_y * window.innerHeight : null)
+        );
       }
-    };
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area === 'local' && changes.xmf_enabled) setEnabled(!!changes.xmf_enabled.newValue, true);
-    });
-    const { xmf_enabled } = await chrome.storage.local.get('xmf_enabled');
-    setEnabled(!!xmf_enabled, false);
-    if (!xmf_enabled) return;
-
-    if (sessionStorage.getItem('xmf_autoscan')) {
-      sessionStorage.removeItem('xmf_autoscan');
       togglePanel(true);
+    };
+    chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (msg?.type !== 'xFollowListOpen') return;
+      openPanel();
+      sendResponse({ opened: true });
+    });
+
+    const url = new URL(location.href);
+    if (url.searchParams.has(OPEN_PARAM)) {
+      url.searchParams.delete(OPEN_PARAM);
+      history.replaceState(history.state, '', url);
+      openPanel();
+    }
+
+    if (sessionStorage.getItem(AUTO_SCAN_KEY)) {
+      sessionStorage.removeItem(AUTO_SCAN_KEY);
+      openPanel();
       setProg('等待关注列表加载…');
       await waitFor('[data-testid="UserCell"]', 15000);
       await sleep(1000);

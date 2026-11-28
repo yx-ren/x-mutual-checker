@@ -11,7 +11,7 @@ async function unfollowViaTab({ id, screen_name, origin }) {
   await chrome.storage.local.remove(key);
   const base = origin || 'https://x.com';
   const tab = await chrome.tabs.create({
-    url: `${base}/${encodeURIComponent(screen_name)}?xmf_unfollow=${encodeURIComponent(id)}`,
+    url: `${base}/${encodeURIComponent(screen_name)}?x_follow_list_unfollow=${encodeURIComponent(id)}`,
     active: false,
   });
   const result = await new Promise((resolve) => {
@@ -33,22 +33,22 @@ async function unfollowViaTab({ id, screen_name, origin }) {
   return result;
 }
 
-// ---------- 开关：点工具栏图标 开启 / 关闭 ----------
-async function refreshBadge() {
-  const { xmf_enabled } = await chrome.storage.local.get('xmf_enabled');
-  await chrome.action.setBadgeText({ text: xmf_enabled ? '开' : '' });
-  await chrome.action.setBadgeBackgroundColor({ color: '#1d9bf0' });
-  await chrome.action.setTitle({ title: xmf_enabled ? '互关检测助手 for X：已开启（点击关闭）' : '互关检测助手 for X：已关闭（点击开启）' });
+function panelUrl(url) {
+  const target = new URL(url);
+  target.searchParams.set('x_follow_list_open', '1');
+  return target.href;
 }
 
 chrome.action.onClicked.addListener(async (tab) => {
-  const { xmf_enabled } = await chrome.storage.local.get('xmf_enabled');
-  const on = !xmf_enabled;
-  await chrome.storage.local.set({ xmf_enabled: on });
-  await refreshBadge();
-  // 开启时如果当前不在 X 页面，直接打开 X
-  if (on && !/^https:\/\/(x|twitter)\.com\//.test(tab.url || '')) chrome.tabs.create({ url: 'https://x.com/home' });
-});
+  if (!/^https:\/\/(x|twitter)\.com\//.test(tab.url || '')) {
+    await chrome.tabs.create({ url: panelUrl('https://x.com/home') });
+    return;
+  }
 
-chrome.runtime.onInstalled.addListener(refreshBadge);
-chrome.runtime.onStartup.addListener(refreshBadge);
+  try {
+    await chrome.tabs.sendMessage(tab.id, { type: 'xFollowListOpen' });
+  } catch {
+    // 刚安装扩展时，已经打开的 X 标签页还没有加载页面脚本。
+    await chrome.tabs.update(tab.id, { url: panelUrl(tab.url) });
+  }
+});

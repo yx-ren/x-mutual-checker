@@ -4,16 +4,16 @@
 // 2. 兜底模式：快速模式不可用时，在关注页自动滚动，读取 X 自己加载的数据
 // 3. 调用 X 的取关接口
 (() => {
-  if (window.__xmfInjected) return;
-  window.__xmfInjected = true;
+  if (window.__xFollowListInjected) return;
+  window.__xFollowListInjected = true;
 
-  const SRC_IN = 'xmf-content';
-  const SRC_OUT = 'xmf-page';
+  const SRC_IN = 'x-follow-list-content';
+  const SRC_OUT = 'x-follow-list-page';
   // X 网页版公开的 Bearer（所有登录用户通用）；优先使用从页面请求里捕获到的
   const FALLBACK_BEARER =
     'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const FALLBACK_QID = 'ath0FIohYC_c3Hj3SsxoCg'; // 2026-10 时的 Following 接口编号，找不到新的时才用
-  const QID_KEY = 'xmf_qid_following';
+  const QID_KEY = 'x_follow_list_qid_following';
   const FOLLOWING_RE = /\/graphql\/([^/]+)\/Following(?:\?|$)/;
 
   let bearer = null;
@@ -67,7 +67,7 @@
   const XH = XMLHttpRequest.prototype.setRequestHeader;
   const XS = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (m, u) {
-    this.__xmfUrl = String(u);
+    this.__xFollowListUrl = String(u);
     return XO.apply(this, arguments);
   };
   XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
@@ -75,7 +75,7 @@
     return XH.apply(this, arguments);
   };
   XMLHttpRequest.prototype.send = function () {
-    const url = this.__xmfUrl;
+    const url = this.__xFollowListUrl;
     if (url && FOLLOWING_RE.test(url)) {
       pageTpl = url;
       this.addEventListener('load', () => {
@@ -385,7 +385,7 @@
   }
 
   // ---------- 悬停卡片：没存简介的账号，读一次他的资料（和打开 X 个人主页时用同一个接口） ----------
-  const PROFILE_QID_KEY = 'xmf_qid_userbyscreenname';
+  const PROFILE_QID_KEY = 'x_follow_list_qid_userbyscreenname';
   async function profileQid(fresh) {
     if (!fresh)
       try {

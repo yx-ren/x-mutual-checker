@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "互关检测助手 for X",
+  "name": "X 关注清单（本地版）",
   "version": "1.9.3",
-  "description": "查看 X（Twitter）上谁取关了你：找出曾经互关、后来取关你的账号，区分真取关与账号受限，并可分批取关。非 X 官方产品。",
+  "description": "查看 X 上未回关的账号，按粉丝数从少到多排序，快速勾选后复查。非 X 官方产品。",
   "permissions": [
     "storage"
   ],
@@ -40,18 +40,19 @@
     }
   ],
   "action": {
-    "default_title": "互关检测助手 for X（点击开启 / 关闭）",
+    "default_title": "打开 X 关注清单（本地版）",
     "default_icon": {
-      "16": "icons/icon16.png",
-      "32": "icons/icon32.png",
-      "48": "icons/icon48.png",
-      "128": "icons/icon128.png"
+      "16": "icons/follow-list-16.png",
+      "32": "icons/follow-list-32.png",
+      "48": "icons/follow-list-48.png",
+      "128": "icons/follow-list-128.png"
     }
   },
   "icons": {
-    "16": "icons/icon16.png",
-    "48": "icons/icon48.png",
-    "128": "icons/icon128.png"
+    "16": "icons/follow-list-16.png",
+    "32": "icons/follow-list-32.png",
+    "48": "icons/follow-list-48.png",
+    "128": "icons/follow-list-128.png"
   },
-  "short_name": "互关检测助手"
+  "short_name": "X 关注清单"
 }
