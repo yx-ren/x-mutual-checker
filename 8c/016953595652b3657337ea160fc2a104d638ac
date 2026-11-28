@@ -1,0 +1,26 @@
+README.md
+  s_d117580dd706ee::t_a1cb039d42e1b8 41-42,65
+  s_d117580dd706ee::t_de3d8be33f51f6 73
+x-mutual-checker/content.js
+  s_d117580dd706ee::t_a1cb039d42e1b8 110,136,214-219,235-251,259,263-264,267-283,503-510,538,596,820,1100-1103
+x-mutual-checker/content.css
+  s_d117580dd706ee::t_a1cb039d42e1b8 107,109-111,113-114,117-118
+docs/following-scan-benchmark.md
+  s_d117580dd706ee::t_de3d8be33f51f6 1-20
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c016953595652b3657337ea160fc2a104d638ac",
+  "prompts": {},
+  "sessions": {
+    "s_d117580dd706ee": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a220a5-5c5d-7041-8215-2ce207017579",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "meixue <renyunxiang.ryx@antgroup.com>"
+    }
+  }
+}
