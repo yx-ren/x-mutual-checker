@@ -158,7 +158,14 @@
     };
   }
 
-  function addUsers(map, owner, data) {
+  function setScannedUser(map, user, changes) {
+    const wasNonFollowback = map.get(user.id)?.followedBy === false;
+    const isNonFollowback = user.followedBy === false;
+    map.set(user.id, user);
+    if (changes && wasNonFollowback !== isNonFollowback) changes.set(user.id, isNonFollowback);
+  }
+
+  function addUsers(map, owner, data, changes) {
     const raw = [];
     collectUsers(data, raw);
     let added = 0;
@@ -167,7 +174,7 @@
       if (!u || u.id === owner) continue;
       const prev = map.get(u.id);
       if (!prev) added++;
-      map.set(u.id, prev ? { ...prev, ...u, followedBy: prev.followedBy || u.followedBy } : u);
+      setScannedUser(map, prev ? { ...prev, ...u, followedBy: prev.followedBy || u.followedBy } : u, changes);
     }
     return { raw: raw.length, added };
   }
@@ -222,7 +229,7 @@
   }
 
   // ---------- 快速模式 ----------
-  async function fastScan(viewerId, map, expectTotal) {
+  async function fastScan(viewerId, map, progress) {
     let qid = await getQid(false);
     let rediscovered = false;
     let features = {};
@@ -236,7 +243,7 @@
     while (!stopFlag) {
       if (Date.now() < rateLimitedUntil) {
         const s = Math.ceil((rateLimitedUntil - Date.now()) / 1000);
-        post('progress', { count: map.size, total: expectTotal, note: `被 X 限流，${s} 秒后自动继续…` });
+        progress(`被 X 限流，${s} 秒后自动继续…`);
         await nap(2000);
         continue;
       }
@@ -288,8 +295,9 @@
         return { ok: false, err: 'HTTP ' + res.status + (msg ? ' ' + msg.slice(0, 60) : '') };
       }
       errors = 0;
-      const { raw, added } = addUsers(map, viewerId, data);
-      post('progress', { count: map.size, total: expectTotal, note: '快速读取中…' });
+      const changes = new Map();
+      const { raw, added } = addUsers(map, viewerId, data, changes);
+      progress('快速读取中…', changes);
       const next = bottomCursor(data);
       if (!raw || !next || next === cursor || !added) return { ok: true, end: true };
       // 不在两页之间加定时等待：标签页在后台时 Chrome 会把定时器拖慢到几十秒一次。
@@ -300,15 +308,26 @@
   }
 
   // ---------- 兜底模式：在关注页自动滚动 ----------
-  async function scrollScan(viewerId, expectTotal) {
+  async function scrollScan(viewerId, map, progress) {
     if (!lists.has(viewerId)) lists.set(viewerId, new Map());
-    const map = lists.get(viewerId);
+    const scrollMap = lists.get(viewerId);
+    const fastIds = new Set(map.keys());
     lastPageEmpty[viewerId] = false;
     let last = -1;
     let idle = 0;
+    let lastMergedSeq = -1;
+    function mergeScrollResults() {
+      const changes = new Map();
+      if (respSeq === lastMergedSeq) return changes;
+      for (const [id, u] of scrollMap) {
+        if (!fastIds.has(id)) setScannedUser(map, u, changes);
+      }
+      lastMergedSeq = respSeq;
+      return changes;
+    }
     while (!stopFlag) {
       if (Date.now() < rateLimitedUntil) {
-        post('progress', { count: map.size, total: expectTotal, note: '被 X 限流，稍后自动继续…' });
+        progress('被 X 限流，稍后自动继续…', mergeScrollResults());
         await nap(2000);
         idle = 0;
         continue;
@@ -323,8 +342,8 @@
       const end = Date.now() + 2500;
       while (!stopFlag && respSeq === seq && Date.now() < end) await sleep(100);
       await nap(200);
-      const n = map.size;
-      post('progress', { count: n, total: expectTotal, note: '滚动读取中…' });
+      const n = scrollMap.size;
+      progress('滚动读取中…', mergeScrollResults());
       if (n !== last) {
         last = n;
         idle = 0;
@@ -332,18 +351,22 @@
       if (lastPageEmpty[viewerId] && idle >= 2) break;
       if (idle >= 5) break;
     }
-    return map;
+    mergeScrollResults();
   }
 
-  async function scan({ viewerId, reqId, allowScroll, expectTotal }) {
+  async function scan({ viewerId, reqId, allowScroll, expectTotal, scanToken }) {
     if (scanning) return post('scanDone', { reqId, error: '已在扫描中' });
     scanning = true;
     stopFlag = false;
     const map = new Map();
+    const progress = (note, changes) => post('progress', {
+      scanToken, count: map.size, total: expectTotal, note,
+      nonFollowbackChanges: changes ? [...changes] : [],
+    });
     let mode = 'fast';
     let fastErr = null;
     let endReached = false;
-    const r = await fastScan(viewerId, map, expectTotal);
+    const r = await fastScan(viewerId, map, progress);
     if (r.ok) endReached = r.end;
     else {
       fastErr = r.err;
@@ -352,9 +375,8 @@
         return post('scanDone', { reqId, needScroll: !stopFlag, fastErr, users: [...map.values()], aborted: stopFlag });
       }
       mode = 'scroll';
-      post('progress', { count: map.size, total: expectTotal, note: '快速模式不可用，改为滚动读取…' });
-      const sm = await scrollScan(viewerId, expectTotal);
-      for (const [id, u] of sm) if (!map.has(id)) map.set(id, u);
+      progress('快速模式不可用，改为滚动读取…');
+      await scrollScan(viewerId, map, progress);
       endReached = !!lastPageEmpty[viewerId];
     }
     scanning = false;
