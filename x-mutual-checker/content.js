@@ -107,6 +107,7 @@
   // ---------- 存储 ----------
   let viewerId = null;
   const skey = () => 'xmf_' + viewerId;
+  const nfbBlueKey = () => `${skey()}_nfb_only_blue`;
   async function load() {
     const r = await chrome.storage.local.get(skey());
     return Object.assign(
@@ -132,6 +133,7 @@
     tab: 'unf',
     kind: 'real',
     onlyBlue: { unf: true, nfb: false },
+    followersSort: 'asc',
     q: '',
     sel: new Set(),
     rowStatus: {},
@@ -209,7 +211,12 @@
                 type: 'checkbox',
                 checked: true,
                 onchange: (e) => {
-                  S.onlyBlue[S.tab] = e.target.checked;
+                  const checked = e.target.checked;
+                  S.onlyBlue[S.tab] = checked;
+                  if (S.tab === 'nfb') {
+                    chrome.storage.local.set({ [nfbBlueKey()]: checked })
+                      .catch(() => setProg('未能保存“仅蓝V”设置'));
+                  }
                   resetPaging();
                   render();
                 },
@@ -225,7 +232,23 @@
               resetPaging();
               render();
             },
-          })
+          }),
+          ref(
+            'followersSort',
+            h(
+              'select',
+              {
+                class: 'xmf-sort', hidden: true, 'aria-label': '粉丝数排序',
+                onchange: (e) => {
+                  S.followersSort = e.target.value;
+                  resetPaging();
+                  render();
+                },
+              },
+              h('option', { value: 'asc' }, '粉丝从少到多'),
+              h('option', { value: 'desc' }, '粉丝从多到少')
+            )
+          )
         ),
         ref('hint', h('div', { class: 'xmf-hint' })),
         ref(
@@ -233,16 +256,31 @@
           h(
             'div',
             { class: 'xmf-quick-select', hidden: true },
-            h('span', null, '粉丝数从少到多'),
-            [30, 50].map((limit) => h(
+            [10, 30, 50].map((limit) => h(
               'button',
               {
                 class: 'xmf-btn sm',
-                title: '在当前筛选结果中勾选，跳过粉丝数未知的账号',
-                onclick: () => selectSmallAccounts(limit),
+                title: '按当前筛选和排序勾选，跳过粉丝数未知的账号',
+                onclick: () => selectFirstAccounts(limit),
               },
               `选前 ${limit} 人`
-            ))
+            )),
+            h(
+              'form',
+              {
+                class: 'xmf-custom-select',
+                onsubmit: (e) => {
+                  e.preventDefault();
+                  selectFirstAccounts(R.customCount.valueAsNumber);
+                },
+              },
+              ref('customCount', h('input', {
+                class: 'xmf-count', type: 'number', inputmode: 'numeric',
+                min: 1, max: Number.MAX_SAFE_INTEGER, step: 1, required: true,
+                placeholder: '自定义', 'aria-label': '自定义勾选人数',
+              })),
+              h('button', { class: 'xmf-btn sm', type: 'submit' }, '勾选')
+            )
           )
         ),
         ref('list', h('div', { class: 'xmf-list' })),
@@ -462,9 +500,14 @@
       list = list.filter(
         (u) => (u.name || '').toLowerCase().includes(S.q) || (u.screen_name || '').toLowerCase().includes(S.q)
       );
-    return S.tab === 'unf'
-      ? list.sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0))
-      : list.sort((a, b) => (a.followers ?? Number.MAX_SAFE_INTEGER) - (b.followers ?? Number.MAX_SAFE_INTEGER));
+    if (S.tab === 'unf') return list.sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0));
+    const direction = S.followersSort === 'asc' ? 1 : -1;
+    return list.sort((a, b) => {
+      const aKnown = Number.isFinite(a.followers);
+      const bKnown = Number.isFinite(b.followers);
+      if (aKnown && bKnown) return direction * (a.followers - b.followers);
+      return Number(bKnown) - Number(aKnown);
+    });
   }
 
   // 列表只渲染前 PAGE 行，点“显示更多”再加，避免几千行一起渲染吃内存
@@ -492,6 +535,7 @@
     R.kinds.hidden = S.tab !== 'unf';
     R.cNfb.textContent = baseList('nfb').length;
     R.blue.checked = S.onlyBlue[S.tab];
+    R.followersSort.hidden = S.tab !== 'nfb';
     R.quickSelect.hidden = S.tab !== 'nfb';
 
     let hint = '';
@@ -549,6 +593,7 @@
     R.all.checked = list.length > 0 && S.sel.size === list.length;
     const disabled = S.bulk || S.scanning || !list.some((u) => Number.isFinite(u.followers));
     for (const button of R.quickSelect.querySelectorAll('button')) button.disabled = disabled;
+    R.customCount.disabled = disabled;
   }
 
   function metaText(u) {
@@ -772,7 +817,7 @@
     selectUsers(on ? S.list || currentList() : []);
   }
 
-  function selectSmallAccounts(limit) {
+  function selectFirstAccounts(limit) {
     const users = currentList().filter((u) => Number.isFinite(u.followers)).slice(0, limit);
     R.list.scrollTop = 0;
     selectUsers(users);
@@ -1052,7 +1097,10 @@
   async function init() {
     for (let i = 0; i < 40 && !(viewerId = getViewerId()); i++) await sleep(500);
     if (!viewerId) return; // 未登录
-    S.st = fixZeroCounts(await load());
+    const key = nfbBlueKey();
+    const [stored, preferences] = await Promise.all([load(), chrome.storage.local.get(key)]);
+    S.st = fixZeroCounts(stored);
+    S.onlyBlue.nfb = preferences[key] === true;
 
     const openPanel = () => {
       if (!root.isConnected) {
