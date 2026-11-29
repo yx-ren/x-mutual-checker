@@ -398,6 +398,56 @@
   }
 
   // ---------- 兜底模式：在对应的列表页自动滚动 ----------
+  function renderedFollowerRows() {
+    return document.querySelectorAll('main ul li[data-index]:has(a[aria-hidden="true"][href][tabindex="-1"])');
+  }
+
+  function readRenderedFollowers(map, byHandle) {
+    for (const row of renderedFollowerRows()) {
+      const link = row.querySelector('a[aria-hidden="true"][href][tabindex="-1"]');
+      const handle = link?.getAttribute('href')?.match(/^\/([a-z0-9_]{1,15})\/?$/i)?.[1];
+      if (!handle) continue;
+      const key = handle.toLowerCase();
+      if (byHandle.has(key)) continue;
+      const action = row.querySelector('button[aria-label]')?.getAttribute('aria-label') || '';
+      const nameId = row.querySelector('[aria-labelledby]')?.getAttribute('aria-labelledby');
+      const user = {
+        id: 'handle:' + key,
+        screen_name: handle,
+        name: (nameId && document.getElementById(nameId)?.textContent.trim()) || handle,
+        avatar: row.querySelector('img[src*="profile_images"]')?.src || '',
+        followers: null,
+        blue: !!row.querySelector('[aria-label="Verified account" i], [aria-label="认证账号"], [aria-label="認證帳號"]'),
+        followedBy: true,
+        following: /^(?:Unfollow|取消关注|取消關注)\s+@/i.test(action) ? true
+          : /^(?:Follow|关注|關注)\s+@/i.test(action) ? false : null,
+      };
+      map.set(user.id, user);
+      byHandle.add(key);
+    }
+  }
+
+  async function scrollRenderedFollowers(viewerId, map, progress) {
+    const scroller = document.scrollingElement || document.documentElement;
+    const seenHandles = new Set([...map.values()].map((u) => u.screen_name.toLowerCase()));
+    window.scrollTo(0, 0);
+    await nap(300);
+    let idle = 0;
+    while (!stopFlag && idle < 4) {
+      checkScanViewer(viewerId);
+      const previousCount = map.size;
+      readRenderedFollowers(map, seenHandles);
+      progress('正在读取 X 页面上的关注者…');
+      const previousTop = scroller.scrollTop;
+      const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      if (!bottom) window.scrollBy(0, Math.max(100, Math.floor(scroller.clientHeight * 0.65)));
+      await nap(bottom ? 650 : 180);
+      idle = previousTop === scroller.scrollTop && map.size === previousCount ? idle + 1 : 0;
+    }
+    // 网页虚拟列表没有结束游标，保留未读到的历史账号。
+    return { endReached: false, rendered: true };
+  }
+
   async function scrollScan(operation, viewerId, map, progress) {
     const followers = operation.name === 'Followers';
     const list = nativeList(operation, viewerId);
@@ -426,6 +476,8 @@
         progress('滚动读取中…', mergeScrollResults());
         break;
       }
+      if (followers && renderedFollowerRows().length)
+        return scrollRenderedFollowers(viewerId, map, progress);
       if (Date.now() < operation.rateLimitedUntil) {
         progress('被 X 限流，稍后自动继续…', mergeScrollResults());
         await nap(2000);
@@ -457,10 +509,10 @@
       map.clear();
       for (const [id, user] of list.users) map.set(id, user);
     }
-    return followers ? list.complete : list.empty;
+    return { endReached: followers ? list.complete : list.empty };
   }
 
-  async function scan({ viewerId, reqId, allowScroll, expectTotal, expectFollowerUsers, scanToken, direction }) {
+  async function scan({ viewerId, reqId, allowScroll, nativeOnly, expectTotal, expectFollowerUsers, scanToken, direction }) {
     if (scanning) return post('scanDone', { reqId, error: '已在扫描中' });
     scanning = true;
     stopFlag = false;
@@ -476,19 +528,27 @@
     let endReached = false;
     try {
       checkScanViewer(viewerId);
-      const r = await fastScan(operation, viewerId, map, progress, scanController.signal, expectFollowerUsers);
-      checkScanViewer(viewerId);
-      if (r.ok) endReached = r.end;
-      else {
-        fastErr = r.err;
-        if (!allowScroll || stopFlag) {
-          return post('scanDone', {
-            reqId, needScroll: !stopFlag, fastErr, mode, endReached, users: [...map.values()], aborted: stopFlag,
-          });
-        }
+      if (allowScroll && (nativeOnly || direction === 'followers' && renderedFollowerRows().length)) {
         mode = 'scroll';
-        progress('快速模式不可用，改为滚动读取…');
-        endReached = await scrollScan(operation, viewerId, map, progress);
+      } else {
+        const r = await fastScan(operation, viewerId, map, progress, scanController.signal, expectFollowerUsers);
+        checkScanViewer(viewerId);
+        if (r.ok) endReached = r.end;
+        else {
+          fastErr = r.err;
+          if (!allowScroll || stopFlag) {
+            return post('scanDone', {
+              reqId, needScroll: !stopFlag, fastErr, mode, endReached, users: [...map.values()], aborted: stopFlag,
+            });
+          }
+          mode = 'scroll';
+        }
+      }
+      if (mode === 'scroll') {
+        progress('正在读取 X 的名单页面…');
+        const result = await scrollScan(operation, viewerId, map, progress);
+        endReached = result.endReached;
+        if (result.rendered) mode = 'rendered';
       }
       checkScanViewer(viewerId);
       post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: endReached && !stopFlag, aborted: stopFlag });

@@ -44,9 +44,17 @@
     return document.cookie.match(/(?:^|;\s*)twid="?u(?:%3D|=)(\d+)/i)?.[1] ?? null;
   }
   function getMyHandle() {
-    const href = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]')?.getAttribute('href');
-    const profilePath = href || (document.querySelector('main [data-testid="editProfileButton"]') ? location.pathname : '');
-    return profilePath.match(/^\/([a-z0-9_]+)\/?$/i)?.[1] ?? null;
+    const profile = document.querySelector(
+      'a[data-testid="AppTabBar_Profile_Link"], nav a:is([aria-label="Profile" i], [aria-label="个人资料"], [aria-label="個人資料"])'
+    );
+    const href = profile?.getAttribute('href');
+    if (href) {
+      const url = new URL(href, location.origin);
+      if (url.origin === location.origin) return url.pathname.match(/^\/([a-z0-9_]+)\/?$/i)?.[1] ?? null;
+    }
+    if (document.querySelector('main [data-testid="editProfileButton"], main a[href="/settings/profile"]'))
+      return location.pathname.match(/^\/([a-z0-9_]+)\/?$/i)?.[1] ?? null;
+    return null;
   }
 
   async function waitFor(sel, ms) {
@@ -564,8 +572,10 @@
     if (tab !== 'followers' || !S.onlyPendingFollowBack) return accounts;
     const { followingAccounts, followingAccountsComplete } = S.st;
     const followingIds = new Set((followingAccounts || []).map((u) => u.id));
+    const followingHandles = new Set((followingAccounts || []).map((u) => u.screen_name?.toLowerCase()));
     return accounts.filter((u) =>
       /^[a-z0-9_]+$/i.test(u.screen_name || '') && !followingIds.has(u.id) &&
+      !(u.id.startsWith('handle:') && followingHandles.has(u.screen_name.toLowerCase())) &&
       u.following !== true && (u.following === false || followingAccountsComplete));
   }
 
@@ -847,6 +857,7 @@
     box.classList.remove('loading');
   }
   function loadKnown(u, box) {
+    if (u.id.startsWith('handle:')) return box.remove();
     const key = `${viewerId}/${u.id}`;
     const hit = KNOWN.get(key);
     if (hit && !(hit instanceof Promise)) return fillKnown(box, hit);
@@ -1113,7 +1124,7 @@
     else setFabProgress(null, null);
   }
 
-  async function startScan() {
+  async function startScan(nativePath) {
     if (S.scanning || S.bulk) return;
     if (!(await syncViewer())) {
       if (!S.scanning && !S.bulk) setProg('当前登录账号还未就绪，请刷新 X 页面后再试');
@@ -1124,14 +1135,14 @@
     const handle = getMyHandle();
     const tab = S.tab;
     const direction = tab === 'followers' ? 'followers' : 'following';
-    const target = handle ? `/${handle}/${direction}` : null;
+    const target = nativePath || (handle ? `/${handle}/${direction}` : null);
     const onListPage = !!target && location.pathname.toLowerCase().replace(/\/$/, '') === target.toLowerCase();
     const token = ++SC.token;
     // 进度条的总数：用上次扫描的关注数估算，在自己主页上能读到准确值
     const domTotal = handle ? readRelationshipCount(handle, direction) : 0;
     const savedTotal = direction === 'followers' ? S.st.followerAccounts?.length : S.st.lastCount;
     const expectFollowerUsers = direction === 'followers' && (
-      domTotal > 0 || (onListPage && !!document.querySelector('[data-testid="UserCell"]'))
+      domTotal > 0 || (onListPage && hasVisibleFollowers())
     );
     S.followReview = null;
     Object.assign(SC, {
@@ -1143,7 +1154,8 @@
     drawProgress();
     // 快速模式在任何页面都能用；只有快速模式失败时才需要去关注页滚动
     const r = await callPage('scan', {
-      viewerId: id, direction, allowScroll: onListPage, expectTotal: SC.total, expectFollowerUsers, scanToken: token,
+      viewerId: id, direction, allowScroll: onListPage, nativeOnly: !!nativePath,
+      expectTotal: SC.total, expectFollowerUsers, scanToken: token,
     });
     if (token !== SC.token) return; // 已经被强制停止，结果作废
     SC.token++;
@@ -1159,7 +1171,7 @@
       setProg(`快速模式不可用（${r.fastErr || '未知原因'}），正在打开${TAB_NAMES[direction]}列表…`);
       setTimeout(() => {
         if (id !== getViewerId()) return setProg('账号已切换，请重新扫描');
-        sessionStorage.setItem(AUTO_SCAN_KEY, JSON.stringify({ tab, id }));
+        sessionStorage.setItem(AUTO_SCAN_KEY, JSON.stringify({ tab, id, target }));
         location.href = target;
       }, 800);
       return;
@@ -1181,12 +1193,16 @@
     return m ? Number(m[1]) : 0;
   }
 
+  function hasVisibleFollowers() {
+    return !!document.querySelector('[data-testid="UserCell"], main li[data-index] a[aria-hidden="true"][href][tabindex="-1"]');
+  }
+
   async function finishScan(r, direction) {
     if (r.error) return setProg(direction === 'followers' ? `${r.error}，已保留上次名单` : r.error);
     if (r.total) SC.total = r.total;
     const users = r.users || [];
     if (direction === 'followers' && !users.length && !r.aborted && (
-      SC.expectFollowerUsers || SC.onListPage && document.querySelector('[data-testid="UserCell"]')
+      SC.expectFollowerUsers || SC.onListPage && hasVisibleFollowers()
     )) return setProg('未能读取 X 页面上的关注者，已保留上次名单');
     if (!users.length && (!r.endReached || r.aborted))
       return setProg(r.aborted ? '已停止，还没读到数据' : direction === 'followers'
@@ -1200,6 +1216,7 @@
     else await applyScan(users, endReached, partial);
     setProg(partial ? `已停止，已保存读取到的 ${users.length} 人` :
       endReached ? `扫描完成 · 读取 ${users.length} 人` :
+      r.mode === 'rendered' ? `已读取 X 页面上的 ${users.length} 人 · 保留此前的名单记录` :
       `扫描未完成 · 已读取 ${users.length} 人 · 保留未读的旧记录`);
     window.scrollTo(0, 0);
   }
@@ -1241,7 +1258,23 @@
   async function applyFollowerScan(users, endReached) {
     const st = await load();
     const now = Date.now();
-    st.followerAccounts = mergeAccounts(st.followerAccounts, users.map((u) => ({ ...u, followedBy: true })), st.followerFirstSeen, endReached, now);
+    const oldAccounts = st.followerAccounts || [];
+    const followerByHandle = new Map(oldAccounts.map((u) => [u.screen_name?.toLowerCase(), u]));
+    const followingByHandle = new Map((st.followingAccounts || []).map((u) => [u.screen_name?.toLowerCase(), u]));
+    const replaced = new Map();
+    const current = users.map((u) => {
+      const handle = u.screen_name?.toLowerCase();
+      const saved = followerByHandle.get(handle);
+      const fromPage = u.id.startsWith('handle:');
+      const id = fromPage ? followingByHandle.get(handle)?.id ?? saved?.id ?? u.id : u.id;
+      if (saved?.id.startsWith('handle:') && saved.id !== id) {
+        replaced.set(saved.id, id);
+        st.followerFirstSeen[id] ??= st.followerFirstSeen[saved.id] ?? saved.firstSeenAt;
+      }
+      return { ...u, id, followers: u.followers ?? saved?.followers ?? null, followedBy: true };
+    });
+    const previous = oldAccounts.map((u) => replaced.has(u.id) ? { ...u, id: replaced.get(u.id) } : u);
+    st.followerAccounts = mergeAccounts(previous, current, st.followerFirstSeen, endReached, now);
     st.followerLastScanAt = now;
     await save(st);
     S.st = st;
@@ -1416,12 +1449,13 @@
       let intent;
       try { intent = JSON.parse(autoScan); } catch { return; }
       if (intent?.id !== viewerId || !Object.hasOwn(TAB_NAMES, intent.tab)) return;
+      const direction = intent.tab === 'followers' ? 'followers' : 'following';
+      if (typeof intent.target !== 'string' ||
+        !new RegExp(`^/[a-z0-9_]+/${direction}$`, 'i').test(intent.target) ||
+        location.pathname.toLowerCase().replace(/\/$/, '') !== intent.target.toLowerCase()) return;
       S.tab = intent.tab;
       openPanel();
-      setProg('正在等待名单加载…');
-      await waitFor('[data-testid="UserCell"]', 15000);
-      await sleep(1000);
-      if (intent.id === getViewerId()) startScan();
+      startScan(intent.target);
     }
   }
   init();
