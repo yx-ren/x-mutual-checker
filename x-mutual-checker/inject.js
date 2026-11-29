@@ -402,6 +402,16 @@
     return document.querySelectorAll('main ul li[data-index]:has(a[aria-hidden="true"][href][tabindex="-1"])');
   }
 
+  function renderedFollowerName(row, profileLink, handle) {
+    const labels = [...row.querySelectorAll('a[href]')]
+      .filter((link) => link.href === profileLink.href && link.getAttribute('aria-hidden') !== 'true')
+      .map((link) => link.textContent.trim())
+      .filter(Boolean);
+    const name = labels[0];
+    if (name && (labels.length > 1 || name.toLowerCase() !== '@' + handle.toLowerCase())) return name;
+    return handle;
+  }
+
   function readRenderedFollowers(map, byHandle) {
     for (const row of renderedFollowerRows()) {
       const link = row.querySelector('a[aria-hidden="true"][href][tabindex="-1"]');
@@ -410,11 +420,10 @@
       const key = handle.toLowerCase();
       if (byHandle.has(key)) continue;
       const action = row.querySelector('button[aria-label]')?.getAttribute('aria-label') || '';
-      const nameId = row.querySelector('[aria-labelledby]')?.getAttribute('aria-labelledby');
       const user = {
         id: 'handle:' + key,
         screen_name: handle,
-        name: (nameId && document.getElementById(nameId)?.textContent.trim()) || handle,
+        name: renderedFollowerName(row, link, handle),
         avatar: row.querySelector('img[src*="profile_images"]')?.src || '',
         followers: null,
         blue: !!row.querySelector('[aria-label="Verified account" i], [aria-label="认证账号"], [aria-label="認證帳號"]'),

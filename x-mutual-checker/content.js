@@ -117,7 +117,7 @@
   async function load(id = viewerId) {
     const key = skey(id);
     const r = await chrome.storage.local.get(key);
-    return Object.assign(
+    const st = Object.assign(
       {
         mutual: {}, unfollowers: {}, ignored: {}, counts: {},
         followingAccounts: null, followingAccountsComplete: false, followerAccounts: null, followerLastScanAt: 0,
@@ -126,6 +126,20 @@
       },
       r[key] || {}
     );
+    if (!st.followerNamesNormalized) {
+      // 1.9.6 的原生扫描把整行文字存成了显示名。
+      for (const user of st.followerAccounts || []) {
+        const handle = user.screen_name;
+        if (!/^[a-z0-9_]+$/i.test(handle || '') || typeof user.name !== 'string') continue;
+        const suffix = new RegExp(
+          `@${handle}\\s*(?:(?:关注了你|關注了你)\\s*(?:回关|回關|取消关注|取消關注|正在关注|正在關注)|Follows you\\s*(?:Follow back|Following|Unfollow))`,
+          'i'
+        ).exec(user.name);
+        if (suffix) user.name = user.name.slice(0, suffix.index).trim() || handle;
+      }
+      st.followerNamesNormalized = true;
+    }
+    return st;
   }
   function fixZeroCounts(st) {
     for (const list of [st.nonFollowback, Object.values(st.unfollowers)]) {
