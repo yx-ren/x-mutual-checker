@@ -1,0 +1,27 @@
+x-mutual-checker/inject.js
+  s_d117580dd706ee::t_f96dcecb282685 34-38,316,343,424,478,480,493,495-496
+x-mutual-checker/manifest.json
+  s_d117580dd706ee::t_364e3959f62a05 4
+使用说明.txt
+  s_d117580dd706ee::t_364e3959f62a05 1
+x-mutual-checker/content.js
+  s_d117580dd706ee::t_7bbc981fc1ca65 48-49,850-851,854,856,866,869-872,885
+  s_d117580dd706ee::t_96227b3763c99c 1025,1040,1300-1305,1307-1311,1315-1318,1326-1329,1348,1360
+  s_d117580dd706ee::t_0b991542d15b83 44,47,107-111,119,152-172,516,518,1118-1123,1127-1128,1131,1138,1146,1150-1155,1158,1160-1164,1189,1388-1389,1413-1414,1416-1419,1424
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "871b5b5ee0c82c87bc3534a8cafa54e278f429ef",
+  "prompts": {},
+  "sessions": {
+    "s_d117580dd706ee": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a220a5-5c5d-7041-8215-2ce207017579",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "meixue <renyunxiang.ryx@antgroup.com>"
+    }
+  }
+}
