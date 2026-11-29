@@ -120,12 +120,26 @@
     const st = Object.assign(
       {
         mutual: {}, unfollowers: {}, ignored: {}, counts: {},
-        followingAccounts: null, followingAccountsComplete: false, followerAccounts: null, followerLastScanAt: 0,
+        followingAccounts: null, followingAccountsComplete: false, followerAccounts: null,
         followingFirstSeen: {}, followerFirstSeen: {},
-        nonFollowback: [], nonFollowbackObservations: {}, lastScanAt: 0, lastCount: 0, unknown: 0,
+        nonFollowback: [], nonFollowbackObservations: {}, lastCompleteScanAt: 0, scanRound: null,
+        lastCount: 0, unknown: 0,
       },
       r[key] || {}
     );
+    if (Array.isArray(st.relationships)) {
+      projectRelationships(st);
+    } else if (st.nonFollowback.length) {
+      // 老版本可能只存了未回关名单，也可能在部分扫描时漏掉名单里的旧记录。
+      const following = new Map((st.followingAccounts || []).map((u) => [u.id, u]));
+      for (const user of st.nonFollowback) {
+        const saved = following.get(user.id);
+        if (!saved || saved.followedBy !== true)
+          following.set(user.id, { ...user, ...saved, followedBy: false });
+      }
+      st.followingAccounts = [...following.values()];
+      st.nonFollowback = st.followingAccounts.filter((u) => u.followedBy === false);
+    }
     if (!st.followerNamesNormalized) {
       // 1.9.6 的原生扫描把整行文字存成了显示名。
       for (const user of st.followerAccounts || []) {
@@ -151,7 +165,64 @@
     }
     return st;
   }
-  const save = (st = S.st) => chrome.storage.local.set({ [skey()]: st });
+  function projectRelationships(st) {
+    const following = [];
+    const followers = [];
+    for (const { followingOrder, followerOrder, ...user } of st.relationships) {
+      if (followingOrder !== undefined)
+        following[followingOrder] = { ...user, firstSeenAt: st.followingFirstSeen[user.id] ?? null };
+      if (followerOrder !== undefined)
+        followers[followerOrder] = { ...user, followedBy: true, firstSeenAt: st.followerFirstSeen[user.id] ?? null };
+    }
+    st.followingAccounts = st.hasFollowingList ? following.filter(Boolean) : null;
+    st.followerAccounts = st.hasFollowerList ? followers.filter(Boolean) : null;
+    st.nonFollowback = (st.followingAccounts || []).filter((user) => user.followedBy === false);
+  }
+
+  function storeRelationships(st) {
+    const { followingAccounts, followerAccounts, nonFollowback, lastScanAt, followerLastScanAt, ...stored } = st;
+    const rows = new Map();
+    const followingIds = new Map();
+    for (const [order, { firstSeenAt, ...user }] of (followingAccounts || []).entries()) {
+      if (user.screen_name && !user.id.startsWith('handle:'))
+        followingIds.set(user.screen_name.toLowerCase(), user.id);
+      if (firstSeenAt != null) stored.followingFirstSeen[user.id] ??= firstSeenAt;
+      rows.set(user.id, { ...user, followingOrder: order });
+    }
+    let followerOrder = 0;
+    for (const { firstSeenAt, ...user } of followerAccounts || []) {
+      const id = user.id.startsWith('handle:')
+        ? followingIds.get(user.screen_name?.toLowerCase()) ?? user.id
+        : user.id;
+      const saved = rows.get(id);
+      if (saved?.followerOrder !== undefined) continue;
+      if (firstSeenAt != null) stored.followerFirstSeen[id] ??= firstSeenAt;
+      rows.set(id, {
+        ...user, ...saved, id, followerOrder: followerOrder++,
+        followers: saved?.followers ?? user.followers,
+        following: user.following,
+      });
+    }
+    stored.relationships = [...rows.values()];
+    stored.hasFollowingList = followingAccounts !== null;
+    stored.hasFollowerList = followerAccounts !== null;
+    return stored;
+  }
+
+  async function changeAccountState(id, update) {
+    const change = async () => {
+      if (id !== getViewerId()) return null;
+      const st = await load(id);
+      if (id !== getViewerId() || update(st) === false) return null;
+      const stored = storeRelationships(st);
+      await chrome.storage.local.set({ [skey(id)]: stored });
+      const projected = { ...stored };
+      projectRelationships(projected);
+      if (id === viewerId && id === getViewerId()) S.st = projected;
+      return projected;
+    };
+    return navigator.locks ? navigator.locks.request(skey(id), change) : change();
+  }
 
   // ---------- 状态 ----------
   const TAB_NAMES = { following: '我关注的', followers: '关注我的', nfb: '未回关' };
@@ -187,7 +258,7 @@
     S.rowStatus = {};
     hideCard(true);
     resetPaging();
-    setProg('');
+    setProg(scanSummary(S.st.scanRound));
     render();
     return true;
   }
@@ -557,7 +628,7 @@
     S.tab = t;
     S.followReview = null;
     S.sel.clear();
-    if (!S.scanning && !S.bulk) setProg('');
+    if (!S.scanning && !S.bulk) setProg(scanSummary(S.st.scanRound));
     resetPaging();
     render();
   }
@@ -641,9 +712,8 @@
     closeRowMenu();
     const st = S.st;
     const nfb = S.tab === 'nfb';
-    const lastScanAt = S.tab === 'followers' ? st.followerLastScanAt : st.lastScanAt;
-    R.sub.textContent = lastScanAt ? `上次扫描 ${fmtDate(lastScanAt).slice(5)}` : '尚未扫描';
-    R.scanBtn.title = S.tab === 'followers' ? '扫描关注我的账号' : '扫描我关注的账号';
+    R.sub.textContent = st.lastCompleteScanAt ? `上次完整扫描 ${fmtDate(st.lastCompleteScanAt).slice(5)}` : '尚未完整扫描';
+    R.scanBtn.title = '扫描我关注的和关注我的账号';
     for (const tab of Object.keys(TAB_NAMES)) {
       const active = S.tab === tab;
       R[`tab_${tab}`].classList.toggle('on', active);
@@ -672,7 +742,7 @@
     const shown = list.slice(0, S.limit || PAGE);
     S.shown = shown;
     rowMeta.clear();
-    const observed = S.tab === 'followers' ? st.followerAccounts : nfb ? st.lastScanAt || st.nonFollowback.length : st.followingAccounts;
+    const observed = S.tab === 'followers' ? st.followerAccounts : st.followingAccounts;
     const emptyText = !observed ? `扫描后查看${TAB_NAMES[S.tab]}名单`
       : reviewingFollowers() ? '没有符合条件的待回关账号'
       : S.tab === 'followers' && !st.followerAccounts.length ? '未发现关注者'
@@ -885,6 +955,13 @@
   // 简介：以前的扫描没存简介，悬停时读一次他的资料补上，顺便更新粉丝数，存回本地
   const PROFILE = new Map();
   let profileSaveTimer = 0;
+  const pendingProfiles = new Map();
+
+  function updateStoredProfile(st, id, fields) {
+    for (const user of [st.unfollowers[id], st.followingAccounts?.find((u) => u.id === id), st.followerAccounts?.find((u) => u.id === id)])
+      if (user) Object.assign(user, fields);
+  }
+
   function loadProfile(u) {
     if (u.bio !== undefined || PROFILE.has(u.id)) return;
     const p = callPage('userProfile', { screenName: u.screen_name });
@@ -897,17 +974,23 @@
       }
       if (!r.ok) return;
       const f = r.user;
-      for (const x of [S.st.unfollowers[u.id], ...S.st.nonFollowback.filter((y) => y.id === u.id), u])
-        if (x) {
-          x.bio = f.bio || '';
-          if (f.followers != null) x.followers = f.followers;
-          if (f.followingCount != null) x.followingCount = f.followingCount;
-          if (f.avatar) x.avatar = f.avatar;
-        }
+      const fields = { bio: f.bio || '' };
+      if (f.followers != null) fields.followers = f.followers;
+      if (f.followingCount != null) fields.followingCount = f.followingCount;
+      if (f.avatar) fields.avatar = f.avatar;
+      Object.assign(u, fields);
+      updateStoredProfile(S.st, u.id, fields);
+      pendingProfiles.set(u.id, { viewerId: id, fields });
       clearTimeout(profileSaveTimer);
       profileSaveTimer = setTimeout(() => {
-        // 扫描保存前仍显示旧名单，资料补查不能把它重新写回存储。
-        if (!S.scanning && viewerId === id) save();
+        const profiles = [...pendingProfiles];
+        pendingProfiles.clear();
+        if (!S.scanning && viewerId === id) {
+          changeAccountState(id, (st) => {
+            for (const [userId, profile] of profiles)
+              if (profile.viewerId === id) updateStoredProfile(st, userId, profile.fields);
+          }).catch(() => {});
+        }
       }, 2000);
       if (HOVER.uid === u.id && !R.card.hidden && HOVER.anchor && HOVER.anchor.isConnected) showCard(HOVER.anchor, u);
     });
@@ -1063,9 +1146,8 @@
 
   async function ignore(u) {
     if (!isCurrentViewer()) return;
-    S.st.ignored[u.id] = 1;
+    await changeAccountState(viewerId, (st) => { st.ignored[u.id] = 1; });
     S.sel.delete(u.id);
-    await save();
     render();
   }
 
@@ -1092,14 +1174,14 @@
 
   // 进度条 + 悬浮按钮上的百分比
   function drawProgress() {
-    if (!S.scanning) return;
+    if (!S.scanning || !SC.direction) return;
     const { count, total, t0 } = SC;
     const el = Date.now() - t0;
     const pct = total ? Math.min(99, Math.floor((count / total) * 100)) : 0;
     R.pfill.style.width = total ? pct + '%' : '';
     R.pbar.classList.toggle('indet', !total);
     let txt = total ? `已读取 ${count} / ${total}（${pct}%）` : `已读取 ${count} 个`;
-    txt += ` · 用时 ${fmtDur(el)}`;
+    txt = scanStepLabel(SC.direction) + txt + ` · 用时 ${fmtDur(el)}`;
     if (total && count > 20 && count < total) txt += ` · 预计还要 ${fmtDur((el / count) * (total - count))}`;
     R.ptext.textContent = txt;
     R.scanCounts.hidden = SC.direction === 'followers';
@@ -1112,7 +1194,7 @@
     if (!S.scanning || d.scanToken !== SC.token) return;
     SC.count = d.count || 0;
     if (d.total) SC.total = d.total;
-    SC.note = d.note || '';
+    if (!SC.stopping) SC.note = d.note ? scanStepLabel(SC.direction) + d.note : '';
     for (const change of Array.isArray(d.nonFollowbackChanges) ? d.nonFollowbackChanges : []) {
       if (!Array.isArray(change)) continue;
       const [id, confirmed] = change;
@@ -1138,7 +1220,23 @@
     else setFabProgress(null, null);
   }
 
-  async function startScan(nativePath) {
+  const SCAN_DIRECTIONS = ['following', 'followers'];
+
+  function scanSummary(round) {
+    if (!round) return '';
+    const steps = SCAN_DIRECTIONS.map((direction) => {
+      const step = round[direction];
+      const label = TAB_NAMES[direction];
+      if (!step) return label + '未扫描';
+      if (step.state === 'complete') return label + '已更新 ' + step.count + ' 人';
+      const count = step.count ? `（已保存 ${step.count} 人）` : '';
+      return `${label}未完成${count}${step.reason ? `（${step.reason}）` : ''}`;
+    });
+    const complete = SCAN_DIRECTIONS.every((direction) => round[direction]?.state === 'complete');
+    return `${complete ? '扫描完成' : round.stopped ? '已停止扫描' : '本轮未完成'} · ${steps.join(' · ')}`;
+  }
+
+  async function startScan(intent) {
     if (S.scanning || S.bulk) return;
     if (!(await syncViewer())) {
       if (!S.scanning && !S.bulk) setProg('当前登录账号还未就绪，请刷新 X 页面后再试');
@@ -1146,59 +1244,102 @@
     }
     if (S.scanning || S.bulk) return;
     const id = viewerId;
-    const handle = getMyHandle();
-    const tab = S.tab;
-    const direction = tab === 'followers' ? 'followers' : 'following';
-    const target = nativePath || (handle ? `/${handle}/${direction}` : null);
-    const onListPage = !!target && location.pathname.toLowerCase().replace(/\/$/, '') === target.toLowerCase();
-    const token = ++SC.token;
-    // 进度条的总数：用上次扫描的关注数估算，在自己主页上能读到准确值
-    const domTotal = handle ? readRelationshipCount(handle, direction) : 0;
-    const savedTotal = direction === 'followers' ? S.st.followerAccounts?.length : S.st.lastCount;
-    const expectFollowerUsers = direction === 'followers' && (
-      domTotal > 0 || (onListPage && hasVisibleFollowers())
-    );
     S.followReview = null;
-    Object.assign(SC, {
-      direction, expectFollowerUsers, onListPage, t0: Date.now(), count: 0, total: domTotal || savedTotal || 0, note: '',
-      confirmed: new Set(), newCount: 0, previous: new Set(S.st.nonFollowback.map((u) => u.id)),
-    });
+    Object.assign(SC, { id, run: null, t0: Date.now(), stopping: false, note: '', direction: null });
     setScanningUI(true);
-    setProg(direction === 'followers' ? '正在读取关注我的账号…' : '正在读取我关注的账号…');
-    drawProgress();
-    // 快速模式在任何页面都能用；只有快速模式失败时才需要去关注页滚动
-    const r = await callPage('scan', {
-      viewerId: id, direction, allowScroll: onListPage, nativeOnly: !!nativePath,
-      expectTotal: SC.total, expectFollowerUsers, scanToken: token,
-    });
-    if (token !== SC.token) return; // 已经被强制停止，结果作废
-    SC.token++;
-    if (id !== getViewerId() || r.accountChanged) {
-      setScanningUI(false);
-      await syncViewer();
-      setProg('账号已切换，本次扫描已停止，请重新扫描');
-      return;
-    }
-    if (r.needScroll) {
-      setScanningUI(false);
-      if (!target) return setProg(`快速扫描失败（${r.fastErr || '未知原因'}）。请打开 X 的个人资料页后再试`);
-      setProg(`快速模式不可用（${r.fastErr || '未知原因'}），正在打开${TAB_NAMES[direction]}列表…`);
-      setTimeout(() => {
-        if (id !== getViewerId()) return setProg('账号已切换，请重新扫描');
-        sessionStorage.setItem(AUTO_SCAN_KEY, JSON.stringify({ tab, id, target }));
-        location.href = target;
-      }, 800);
-      return;
-    }
     R.stopBtn.disabled = true;
-    clearInterval(SC.timer);
+    let navigating = false;
     try {
-      await finishScan(r, direction);
+      let state;
+      if (intent) {
+        state = await load(id);
+        if (intent.run !== state.scanRound?.id || state.scanRound[intent.direction]) return;
+        S.st = state;
+      } else {
+        state = await changeAccountState(id, (st) => {
+          st.scanRound = { id: crypto.randomUUID(), at: Date.now() };
+        });
+        if (!state) return;
+      }
+      const run = state.scanRound.id;
+      SC.t0 = state.scanRound.at;
+      SC.run = run;
+      R.stopBtn.disabled = false;
+      for (const direction of SCAN_DIRECTIONS) {
+        if (state.scanRound[direction] || SC.stopping) continue;
+        SC.direction = direction;
+        const handle = getMyHandle();
+        const nativePath = intent?.direction === direction ? intent.target : null;
+        const target = nativePath || (handle ? `/${handle}/${direction}` : null);
+        const onListPage = !!target && location.pathname.toLowerCase().replace(/\/$/, '') === target.toLowerCase();
+        const domTotal = handle ? readRelationshipCount(handle, direction) : 0;
+        const savedTotal = direction === 'followers' ? state.followerAccounts?.length : state.lastCount;
+        const expectFollowerUsers = direction === 'followers' && (domTotal > 0 || onListPage && hasVisibleFollowers());
+        const token = ++SC.token;
+        Object.assign(SC, {
+          count: 0, total: domTotal || savedTotal || 0, note: '',
+          confirmed: new Set(), newCount: 0, previous: new Set(state.nonFollowback.map((u) => u.id)),
+        });
+        setProg(scanStepLabel(direction) + '正在读取…');
+        drawProgress();
+        const r = await callPage('scan', {
+          viewerId: id, direction, allowScroll: onListPage, nativeOnly: !!nativePath,
+          expectTotal: SC.total, expectFollowerUsers, scanToken: token,
+        });
+        if (token !== SC.token) return;
+        if (id !== getViewerId() || r.accountChanged) {
+          setScanningUI(false);
+          await syncViewer();
+          setProg('账号已切换，本轮扫描已停止');
+          return;
+        }
+        if (r.needScroll && target && !onListPage && !SC.stopping) {
+          const latest = await load(id);
+          if (token !== SC.token || id !== getViewerId()) return;
+          if (latest.scanRound?.id !== run) {
+            setProg('另一个标签页已开始新的扫描');
+            return;
+          }
+          if (!SC.stopping) {
+            sessionStorage.setItem(AUTO_SCAN_KEY, JSON.stringify({
+              tab: S.tab, id, target, direction, run, selection: [...S.sel],
+            }));
+            navigating = true;
+            R.stopBtn.disabled = true;
+            setProg(scanStepLabel(direction) + '正在打开 X 名单页…');
+            location.href = target;
+            return;
+          }
+        }
+        const outcome = scanOutcome(r, direction, expectFollowerUsers || onListPage && hasVisibleFollowers(), domTotal);
+        state = await changeAccountState(id, (st) => {
+          if (st.scanRound?.id !== run || token !== SC.token) return false;
+          if (outcome.users) {
+            if (direction === 'following') applyScan(st, outcome.users, outcome.state === 'complete', st.scanRound.at);
+            else applyFollowerScan(st, outcome.users, outcome.state === 'complete', st.scanRound.at);
+          }
+          st.scanRound[direction] = { state: outcome.state, count: outcome.users?.length || 0, reason: outcome.reason };
+          if (SC.stopping || r.aborted) st.scanRound.stopped = true;
+          if (!st.scanRound.stopped && SCAN_DIRECTIONS.every((step) => st.scanRound[step]?.state === 'complete'))
+            st.lastCompleteScanAt = st.scanRound.at;
+        });
+        if (!state) {
+          if (id === getViewerId()) setProg('另一个标签页已开始新的扫描');
+          return;
+        }
+        render();
+        if (r.aborted) break;
+      }
+      setProg(scanSummary(state.scanRound));
     } catch {
-      setProg('扫描结果保存失败，已保留上次名单');
+      setProg('本轮扫描未能继续，已保存的名单可继续查看');
     } finally {
-      setScanningUI(false);
+      if (!navigating && S.scanning && SC.id === id) setScanningUI(false);
     }
+  }
+
+  function scanStepLabel(direction) {
+    return `${direction === 'following' ? 1 : 2}/2 · ${TAB_NAMES[direction]} · `;
   }
 
   function readRelationshipCount(handle, direction) {
@@ -1211,44 +1352,48 @@
     return !!document.querySelector('[data-testid="UserCell"], main li[data-index] a[aria-hidden="true"][href][tabindex="-1"]');
   }
 
-  async function finishScan(r, direction) {
-    if (r.error) return setProg(direction === 'followers' ? `${r.error}，已保留上次名单` : r.error);
-    if (r.total) SC.total = r.total;
-    const users = r.users || [];
-    if (direction === 'followers' && !users.length && !r.aborted && (
-      SC.expectFollowerUsers || SC.onListPage && hasVisibleFollowers()
-    )) return setProg('未能读取 X 页面上的关注者，已保留上次名单');
-    if (!users.length && (!r.endReached || r.aborted))
-      return setProg(r.aborted ? '已停止，还没读到数据' : direction === 'followers'
-        ? `未能读取关注者${r.fastErr ? `（${r.fastErr}）` : ''}，已保留上次名单`
-        : '没有读到名单，请重试');
-    if (direction === 'following' && users.length >= 20 && !users.some((u) => u.followedBy === true))
-      return setProg('无法确认回关状态，已保留上次名单');
-    const partial = !!r.aborted;
-    const endReached = !!r.endReached && !partial;
-    if (direction === 'followers') await applyFollowerScan(users, endReached);
-    else await applyScan(users, endReached, partial);
-    setProg(partial ? `已停止，已保存读取到的 ${users.length} 人` :
-      endReached ? `扫描完成 · 读取 ${users.length} 人` :
-      r.mode === 'rendered' ? `已读取 X 页面上的 ${users.length} 人 · 保留此前的名单记录` :
-      `扫描未完成 · 已读取 ${users.length} 人 · 保留未读的旧记录`);
-    window.scrollTo(0, 0);
+  function scanOutcome(result, direction, expectFollowerUsers, domTotal) {
+    const users = Array.isArray(result.users) ? result.users : [];
+    const following = direction === 'following';
+    const endReached = result.endReached && !result.aborted && !SC.stopping;
+    if (result.error) return { state: 'failed', reason: result.error };
+    if (!users.length && !result.aborted && (following ? domTotal > 0 : expectFollowerUsers))
+      return { state: 'failed', reason: 'X 显示有账号，但未读到名单' };
+    if (following && users.length >= 20 && !users.some((u) => u.followedBy === true))
+      return { state: 'failed', reason: '无法确认回关状态' };
+    const reason = result.aborted || SC.stopping ? '已停止'
+      : result.needScroll ? '请打开 X 个人资料页后重试'
+      : result.mode === 'rendered' ? 'X 网页未确认名单末尾'
+      : result.fastErr || '未读到名单末尾';
+    if (endReached) return { state: 'complete', users };
+    if (users.length) return { state: 'partial', users, reason };
+    return { state: 'failed', reason };
   }
 
   function stopScan() {
     if (!S.scanning) return;
+    SC.stopping = true;
     R.stopBtn.disabled = true;
     R.stopBtn.textContent = '正在停止…';
     SC.note = '正在停止，马上保存已读取的部分…';
     setProg(SC.note);
     window.postMessage({ source: SRC_IN, type: 'stopScan' }, location.origin);
-    // 兜底：3 秒还没停下就直接结束界面上的扫描状态
-    const token = SC.token;
-    setTimeout(() => {
-      if (S.scanning && token === SC.token) {
-        SC.token++;
+    const { id, run, direction, token } = SC;
+    setTimeout(async () => {
+      if (!S.scanning || token !== SC.token) return;
+      SC.token++;
+      try {
+        const state = await changeAccountState(id, (st) => {
+          if (st.scanRound?.id !== run) return false;
+          st.scanRound.stopped = true;
+          if (direction && !st.scanRound[direction])
+            st.scanRound[direction] = { state: 'failed', count: 0, reason: '已停止' };
+        });
+        if (state) setProg(scanSummary(state.scanRound));
+      } catch {
+        setProg('已停止扫描');
+      } finally {
         setScanningUI(false);
-        setProg('已停止');
       }
     }, 3000);
   }
@@ -1269,9 +1414,7 @@
     return [...updated.values()];
   }
 
-  async function applyFollowerScan(users, endReached) {
-    const st = await load();
-    const now = Date.now();
+  function applyFollowerScan(st, users, endReached, now) {
     const oldAccounts = st.followerAccounts || [];
     const followerByHandle = new Map(oldAccounts.map((u) => [u.screen_name?.toLowerCase(), u]));
     const followingByHandle = new Map((st.followingAccounts || []).map((u) => [u.screen_name?.toLowerCase(), u]));
@@ -1289,58 +1432,52 @@
     });
     const previous = oldAccounts.map((u) => replaced.has(u.id) ? { ...u, id: replaced.get(u.id) } : u);
     st.followerAccounts = mergeAccounts(previous, current, st.followerFirstSeen, endReached, now);
-    st.followerLastScanAt = now;
-    await save(st);
-    S.st = st;
+    const confirmed = new Set(current.map((user) => user.id));
+    const confirmedHandles = new Set(current.map((user) => user.screen_name?.toLowerCase()).filter(Boolean));
+    for (const user of st.followingAccounts || []) {
+      const found = confirmed.has(user.id) || confirmedHandles.has(user.screen_name?.toLowerCase());
+      if (!found && !endReached) continue;
+      user.followedBy = found;
+      observeFollowback(st, user, now);
+    }
+    st.unknown = (st.followingAccounts || []).filter((u) => u.followedBy == null).length;
   }
 
-  async function applyScan(users, endReached, partial) {
-    const st = await load();
-    const now = Date.now();
+  function applyScan(st, users, endReached, now) {
     applyCountCache(st, users);
     const cur = new Map(users.map((u) => [u.id, u]));
+    if (!endReached) {
+      const saved = new Map((st.followingAccounts || []).map((user) => [user.id, user]));
+      for (const [id, user] of cur)
+        if (user.followedBy == null) cur.set(id, { ...user, followedBy: saved.get(id)?.followedBy ?? null });
+    }
     st.followingAccounts = mergeAccounts(st.followingAccounts, cur.values(), st.followingFirstSeen, endReached, now);
     st.followingAccountsComplete = endReached;
+    for (const user of users) observeFollowback(st, user, now);
+    if (endReached) {
+      for (const id of Object.keys(st.unfollowers))
+        if (!cur.has(id)) delete st.unfollowers[id];
+    }
+    st.unknown = st.followingAccounts.filter((u) => u.followedBy == null).length;
+    st.lastCount = st.followingAccounts.length;
+  }
 
-    // 曾经互关、现在仍在我的关注里、但对方已不再关注我 => 取关了我
-    for (const id of Object.keys(st.mutual)) {
-      const u = cur.get(id);
-      if (u && u.followedBy === false && !st.unfollowers[id]) {
-        st.unfollowers[id] = { ...u, detectedAt: now };
-      }
-    }
-    for (const id of Object.keys(st.unfollowers)) {
-      const u = cur.get(id);
-      if (u) {
-        if (u.followedBy) delete st.unfollowers[id]; // 又关注回来了
-        else st.unfollowers[id] = { ...st.unfollowers[id], ...u, detectedAt: st.unfollowers[id].detectedAt };
-      } else if (endReached) delete st.unfollowers[id]; // 我已经不关注他了
-    }
-    const fresh = [];
+  function observeFollowback(st, user, now) {
+    const { id, followedBy } = user;
     const observations = st.nonFollowbackObservations;
-    for (const u of cur.values()) {
-      if (u.followedBy === true) {
-        st.mutual[u.id] = 1;
-        delete observations[u.id];
-      } else if (u.followedBy === false) {
-        const previous = observations[u.id];
-        observations[u.id] = {
-          firstAt: previous?.firstAt ?? now,
-          lastAt: Math.max(previous?.lastAt ?? now, now),
-        };
-        fresh.push(u);
-      }
+    if (followedBy === true) {
+      st.mutual[id] = 1;
+      delete st.unfollowers[id];
+      delete observations[id];
+    } else if (followedBy === false) {
+      if (st.mutual[id] || st.unfollowers[id])
+        st.unfollowers[id] = { ...user, detectedAt: st.unfollowers[id]?.detectedAt ?? now };
+      const previous = observations[id];
+      observations[id] = {
+        firstAt: previous?.firstAt ?? now,
+        lastAt: Math.max(previous?.lastAt ?? now, now),
+      };
     }
-
-    // 读到明确关系才更新观察时长。未读到底时，名单也保留未确认的旧记录。
-    st.nonFollowback = endReached ? fresh : st.nonFollowback.filter((u) => cur.get(u.id)?.followedBy == null).concat(fresh);
-    if (!partial) {
-      st.unknown = users.filter((u) => u.followedBy == null).length;
-      st.lastScanAt = now;
-      st.lastCount = users.length;
-    }
-    await save(st);
-    S.st = st;
   }
 
   // ---------- 取关 ----------
@@ -1375,15 +1512,17 @@
       return false;
     }
     if (r && r.ok) {
-      const st = S.st;
-      delete st.unfollowers[u.id];
-      delete st.mutual[u.id];
-      st.nonFollowback = st.nonFollowback.filter((x) => x.id !== u.id);
-      if (st.followingAccounts) st.followingAccounts = st.followingAccounts.filter((x) => x.id !== u.id);
-      st.lastCount = Math.max(0, st.lastCount - 1);
+      await changeAccountState(owner, (st) => {
+        delete st.unfollowers[u.id];
+        delete st.mutual[u.id];
+        if (st.followingAccounts) st.followingAccounts = st.followingAccounts.filter((x) => x.id !== u.id);
+        for (const follower of st.followerAccounts || [])
+          if (follower.id === u.id || follower.id.startsWith('handle:') && follower.screen_name?.toLowerCase() === u.screen_name?.toLowerCase())
+            follower.following = false;
+        st.lastCount = Math.max(0, st.lastCount - 1);
+      });
       S.sel.delete(u.id);
       delete S.rowStatus[u.id];
-      await save();
     } else {
       S.rowStatus[u.id] = { text: '失败：' + ((r && r.error) || '未知错误'), err: true };
     }
@@ -1449,6 +1588,16 @@
       openPanel();
       sendResponse({ opened: true });
     });
+    chrome.storage.onChanged?.addListener((changes) => {
+      const id = viewerId;
+      if (!changes[skey(id)] || id !== getViewerId() || S.scanning || S.bulk) return;
+      load(id).then((st) => {
+        if (id !== viewerId || id !== getViewerId() || S.scanning || S.bulk) return;
+        S.st = st;
+        setProg(scanSummary(st.scanRound));
+        render();
+      }).catch(() => {});
+    });
 
     const url = new URL(location.href);
     if (url.searchParams.has(OPEN_PARAM)) {
@@ -1463,13 +1612,14 @@
       let intent;
       try { intent = JSON.parse(autoScan); } catch { return; }
       if (intent?.id !== viewerId || !Object.hasOwn(TAB_NAMES, intent.tab)) return;
-      const direction = intent.tab === 'followers' ? 'followers' : 'following';
-      if (typeof intent.target !== 'string' ||
-        !new RegExp(`^/[a-z0-9_]+/${direction}$`, 'i').test(intent.target) ||
+      if (!SCAN_DIRECTIONS.includes(intent.direction) || intent.run !== S.st.scanRound?.id ||
+        typeof intent.target !== 'string' ||
+        !new RegExp(`^/[a-z0-9_]+/${intent.direction}$`, 'i').test(intent.target) ||
         location.pathname.toLowerCase().replace(/\/$/, '') !== intent.target.toLowerCase()) return;
       S.tab = intent.tab;
+      if (Array.isArray(intent.selection)) S.sel = new Set(intent.selection);
       openPanel();
-      startScan(intent.target);
+      startScan(intent);
     }
   }
   init();
