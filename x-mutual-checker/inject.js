@@ -31,6 +31,11 @@
   }
   const post = (type, data = {}) => window.postMessage({ source: SRC_OUT, type, ...data }, location.origin);
   const getCookie = (k) => (document.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]+)')) || [])[1];
+  const activeViewer = () => getCookie('twid')?.match(/^"?u(?:%3D|=)(\d+)/i)?.[1] ?? null;
+  const ACCOUNT_CHANGED = new Error('账号已切换');
+  function checkScanViewer(viewerId) {
+    if (activeViewer() !== viewerId) throw ACCOUNT_CHANGED;
+  }
 
   // ---------- 捕获 X 自己的请求（只读，不改） ----------
   function readAuth(h) {
@@ -308,6 +313,7 @@
     let cursor = null;
     let errors = 0;
     while (!stopFlag) {
+      checkScanViewer(viewerId);
       if (Date.now() < operation.rateLimitedUntil) {
         const s = Math.ceil((operation.rateLimitedUntil - Date.now()) / 1000);
         progress(`被 X 限流，${s} 秒后自动继续…`);
@@ -334,6 +340,7 @@
         clearTimeout(timeout);
         signal.removeEventListener('abort', abort);
       }
+      checkScanViewer(viewerId);
       if (stopFlag) break;
       if (!res) {
         if (++errors >= 3) return { ok: false, err: '网络请求失败' };
@@ -414,6 +421,7 @@
       return changes;
     }
     while (!stopFlag) {
+      checkScanViewer(viewerId);
       if (followers && list.complete) {
         progress('滚动读取中…', mergeScrollResults());
         break;
@@ -467,7 +475,9 @@
     let fastErr = null;
     let endReached = false;
     try {
+      checkScanViewer(viewerId);
       const r = await fastScan(operation, viewerId, map, progress, scanController.signal, expectFollowerUsers);
+      checkScanViewer(viewerId);
       if (r.ok) endReached = r.end;
       else {
         fastErr = r.err;
@@ -480,8 +490,10 @@
         progress('快速模式不可用，改为滚动读取…');
         endReached = await scrollScan(operation, viewerId, map, progress);
       }
+      checkScanViewer(viewerId);
       post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: endReached && !stopFlag, aborted: stopFlag });
-    } catch {
+    } catch (err) {
+      if (err === ACCOUNT_CHANGED) return post('scanDone', { reqId, accountChanged: true });
       post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: false, aborted: stopFlag, error: '读取列表失败' });
     } finally {
       scanning = false;
