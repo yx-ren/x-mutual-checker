@@ -1,0 +1,28 @@
+x-mutual-checker/content.js
+  s_d117580dd706ee::t_8996ccc83468ac 860
+  s_d117580dd706ee::t_7383d318e0699b 575,578,1127,1138,1145,1157-1158,1174,1196-1199,1205,1219,1261-1277,1452-1455,1458
+  s_d117580dd706ee::t_d48f369b20581a 47-57
+x-mutual-checker/manifest.json
+  s_d117580dd706ee::t_8996ccc83468ac 4
+x-mutual-checker/inject.js
+  s_d117580dd706ee::t_dc83d491827db3 402,405,426,432,435-436,439,441,445,447-448,512,549-551
+  s_d117580dd706ee::t_1a8ee5a6f27fc6 401,403-404,406-425,427-431,433-434,437-438,440,442-444,446,449-450,479-480,515,531,533-548
+使用说明.txt
+  s_d117580dd706ee::t_8996ccc83468ac 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4b82bd180be5fa465073e79597630ee372a670f4",
+  "prompts": {},
+  "sessions": {
+    "s_d117580dd706ee": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a220a5-5c5d-7041-8215-2ce207017579",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "meixue <renyunxiang.ryx@antgroup.com>"
+    }
+  }
+}
