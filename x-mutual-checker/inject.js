@@ -1,7 +1,7 @@
 // 运行在页面主环境（MAIN world）：
-// 1. 快速模式：直接调用 X 网页版的 Following 接口翻页读取（每页 50 人，约 0.4 秒）
-//    接口编号从 X 自己的代码里自动查找，X 更新后也能跟上
-// 2. 兜底模式：快速模式不可用时，在关注页自动滚动，读取 X 自己加载的数据
+// 1. 快速模式：直接调用 X 网页版的 Following / Followers 接口翻页读取
+//    接口编号从页面请求或 X 自己的代码里查找
+// 2. 兜底模式：在对应列表页自动滚动，读取 X 自己加载的数据
 // 3. 调用 X 的取关接口
 (() => {
   if (window.__xFollowListInjected) return;
@@ -13,17 +13,15 @@
   const FALLBACK_BEARER =
     'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const FALLBACK_QID = 'ath0FIohYC_c3Hj3SsxoCg'; // 2026-10 时的 Following 接口编号，找不到新的时才用
-  const QID_KEY = 'x_follow_list_qid_following';
-  const FOLLOWING_RE = /\/graphql\/([^/]+)\/Following(?:\?|$)/;
+  const LIST_RE = /\/graphql\/([\w-]+)\/(Following|Followers)(?:\?|$)/;
+  const operations = Object.fromEntries(['Following', 'Followers'].map((name) => [name, {
+    name, pageTpl: null, lists: new Map(), rateLimitedUntil: 0,
+  }]));
 
   let bearer = null;
-  let pageTpl = null; // X 页面自己发过的 Following 请求（用来拿接口编号和参数）
-  const lists = new Map(); // 列表主人 userId -> Map(用户id -> 用户)，兜底模式用
-  const lastPageEmpty = {};
-  let respSeq = 0;
-  let rateLimitedUntil = 0;
   let scanning = false;
   let stopFlag = false;
+  let scanController;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   // 扫描里用的等待：点“停止”后 0.1 秒内就能退出
@@ -54,10 +52,11 @@
     } catch {}
     const res = await origFetch.apply(this, arguments);
     try {
-      if (FOLLOWING_RE.test(url)) {
-        pageTpl = url;
-        if (res.status === 429) markRateLimited(res.headers.get('x-rate-limit-reset'));
-        else res.clone().json().then((d) => handlePage(url, d)).catch(() => {});
+      const operation = operations[url.match(LIST_RE)?.[2]];
+      if (operation) {
+        operation.pageTpl = url;
+        if (res.status === 429) markRateLimited(operation, res.headers.get('x-rate-limit-reset'));
+        else res.clone().json().then((d) => handlePage(operation, url, d)).catch(() => {});
       }
     } catch {}
     return res;
@@ -76,22 +75,23 @@
   };
   XMLHttpRequest.prototype.send = function () {
     const url = this.__xFollowListUrl;
-    if (url && FOLLOWING_RE.test(url)) {
-      pageTpl = url;
+    const operation = operations[url?.match(LIST_RE)?.[2]];
+    if (operation) {
+      operation.pageTpl = url;
       this.addEventListener('load', () => {
         try {
-          if (this.status === 429) return markRateLimited(this.getResponseHeader('x-rate-limit-reset'));
+          if (this.status === 429) return markRateLimited(operation, this.getResponseHeader('x-rate-limit-reset'));
           const d = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
-          if (d) handlePage(url, d);
+          if (d) handlePage(operation, url, d);
         } catch {}
       });
     }
     return XS.apply(this, arguments);
   };
 
-  function markRateLimited(reset) {
+  function markRateLimited(operation, reset) {
     const t = Number(reset) * 1000;
-    rateLimitedUntil = t > Date.now() ? Math.min(t, Date.now() + 15 * 60e3) : Date.now() + 60e3;
+    operation.rateLimitedUntil = t > Date.now() ? Math.min(t, Date.now() + 15 * 60e3) : Date.now() + 60e3;
   }
 
   // ---------- 解析 ----------
@@ -138,6 +138,7 @@
     const RP = r.relationship_perspectives || {};
     const RC = r.relationship_counts || {};
     let fb = RP.followed_by !== undefined ? RP.followed_by : L.followed_by;
+    const following = RP.following ?? L.following;
     // 老版本数据结构里，X 只在“对方关注了你”时才返回 followed_by
     if (fb === undefined && (r.legacy || r.relationship_perspectives)) fb = false;
     const followers = typeof RC.followers === 'number' ? RC.followers : typeof L.followers_count === 'number' ? L.followers_count : null;
@@ -150,6 +151,7 @@
       verifiedType: (r.verification && r.verification.verified_type) || L.verified_type || '',
       followers,
       followedBy: fb === undefined || fb === null ? null : !!fb,
+      following: typeof following === 'boolean' ? following : null,
       // 账号状态：X 给受限账号打的标记（主页会显示「此账号暂时受限」），以及对方当前关注了多少人
       interstitial: (r.profile_metadata && r.profile_metadata.profile_interstitial_type) || '',
       followingCount: typeof RC.following === 'number' ? RC.following : null,
@@ -169,53 +171,111 @@
     const raw = [];
     collectUsers(data, raw);
     let added = 0;
+    let invalid = 0;
     for (const r of raw) {
       const u = norm(r);
-      if (!u || u.id === owner) continue;
+      if (!u) {
+        invalid++;
+        continue;
+      }
+      if (u.id === owner) continue;
       const prev = map.get(u.id);
       if (!prev) added++;
       setScannedUser(map, prev ? { ...prev, ...u, followedBy: prev.followedBy || u.followedBy } : u, changes);
     }
-    return { raw: raw.length, added };
+    return { raw: raw.length, added, invalid };
+  }
+
+  function followersPage(data) {
+    const result = data?.data?.user?.result;
+    const timeline = result?.timeline_v2 ?? result?.timeline;
+    const instructions = (timeline?.timeline ?? timeline)?.instructions;
+    if (!Array.isArray(instructions) || data.errors?.length) return null;
+    const entries = instructions.flatMap((instruction) => [
+      ...(instruction.entries || (instruction.entry ? [instruction.entry] : [])),
+      ...(instruction.moduleItems || []),
+    ]);
+    const terminated = instructions.some((instruction) => instruction.type === 'TimelineTerminateTimeline' && instruction.direction === 'Bottom');
+    const cursor = bottomCursor(entries);
+    const items = [];
+    for (const entry of entries) {
+      const candidates = entry.content?.items ?? [entry];
+      for (const candidate of candidates) {
+        const item = (candidate.item ?? candidate.content)?.itemContent ?? candidate.itemContent;
+        if (item?.user_results || /(?:^|-)user-/.test(candidate.entryId || '') || item?.itemType === 'TimelineUser')
+          items.push(item);
+      }
+    }
+    if (!items.length && !cursor && !terminated) return null;
+    return { items, expected: items.length, cursor, terminated };
+  }
+
+  function nativeList(operation, owner) {
+    if (!operation.lists.has(owner)) {
+      operation.lists.set(owner, { users: new Map(), empty: false, seq: 0, generation: 0, started: false, complete: false, cursor: null });
+    }
+    return operation.lists.get(owner);
   }
 
   // X 页面自己加载的数据（兜底模式用）
-  function handlePage(url, data) {
-    const owner = varsOf(url).userId;
-    if (!owner) return;
-    if (!lists.has(owner)) lists.set(owner, new Map());
-    const { raw } = addUsers(lists.get(owner), owner, data);
-    lastPageEmpty[owner] = raw === 0;
-    respSeq++;
+  function handlePage(operation, url, data) {
+    const vars = varsOf(url);
+    if (!vars.userId) return;
+    const owner = String(vars.userId);
+    const list = nativeList(operation, owner);
+    if (operation.name === 'Followers') {
+      const page = followersPage(data);
+      if (!page) return;
+      if (!vars.cursor) {
+        list.users.clear();
+        list.generation++;
+        list.started = true;
+      } else if (vars.cursor !== list.cursor) {
+        list.started = false;
+      }
+      const { raw, invalid } = addUsers(list.users, owner, page.items);
+      if (invalid || raw < page.expected) list.started = false;
+      list.complete = list.started && (page.terminated || !page.cursor || (!raw && page.cursor === vars.cursor));
+      list.cursor = page.cursor;
+    } else {
+      const { raw } = addUsers(list.users, owner, data);
+      list.empty = raw === 0;
+    }
+    list.seq++;
   }
 
   // ---------- 找接口编号：X 的代码里写着 queryId:"xxx",operationName:"Following" ----------
-  async function discoverQid(op = 'Following') {
+  async function discoverQid(op, signal) {
+    const queryId = `["']?queryId["']?\\s*:\\s*["']([\\w-]+)["']`;
+    const operationName = `["']?operationName["']?\\s*:\\s*["']${op}["']`;
+    const qidPattern = new RegExp(`(?:^|[{,])\\s*(?:${queryId}\\s*,\\s*${operationName}|${operationName}\\s*,\\s*${queryId})`);
     const srcs = [...document.scripts].map((s) => s.src).filter((s) => /client-web/.test(s));
     for (const src of srcs) {
+      if (signal?.aborted) break;
       try {
-        const t = await (await origFetch(src)).text();
-        const m = t.match(new RegExp('queryId:"([^"]+)",operationName:"' + op + '"'));
-        if (m) return m[1];
+        const t = await (await origFetch(src, { signal })).text();
+        const m = t.match(qidPattern);
+        if (m) return m[1] || m[2];
       } catch {}
     }
     return null;
   }
 
-  async function getQid(fresh) {
+  async function getQid(operation, fresh, signal) {
+    const key = 'x_follow_list_qid_' + operation.name.toLowerCase();
     if (!fresh) {
-      if (pageTpl) return (pageTpl.match(FOLLOWING_RE) || [])[1];
+      if (operation.pageTpl) return operation.pageTpl.match(LIST_RE)[1];
       try {
-        const c = localStorage.getItem(QID_KEY);
+        const c = localStorage.getItem(key);
         if (c) return c;
       } catch {}
     }
-    const q = await discoverQid();
+    const q = await discoverQid(operation.name, signal);
     if (q)
       try {
-        localStorage.setItem(QID_KEY, q);
+        localStorage.setItem(key, q);
       } catch {}
-    return q || FALLBACK_QID;
+    return q || (operation.name === 'Following' ? FALLBACK_QID : null);
   }
 
   function apiHeaders() {
@@ -229,39 +289,50 @@
   }
 
   // ---------- 快速模式 ----------
-  async function fastScan(viewerId, map, progress) {
-    let qid = await getQid(false);
+  async function fastScan(operation, viewerId, map, progress, signal, expectFollowerUsers) {
+    let qid = await getQid(operation, false, signal);
+    if (!qid) return { ok: false, err: '找不到 ' + operation.name + ' 接口' };
     let rediscovered = false;
     let features = {};
-    if (pageTpl) {
+    const template = operation.pageTpl;
+    const templateParams = template ? new URL(template, location.origin).searchParams : new URLSearchParams();
+    if (template) {
       try {
-        features = JSON.parse(new URL(pageTpl, location.origin).searchParams.get('features') || '{}');
+        features = JSON.parse(templateParams.get('features') || '{}') || {};
       } catch {}
     }
+    const vars = { ...varsOf(template || ''), userId: viewerId, count: 100, includePromotedContent: false };
+    const followers = operation.name === 'Followers';
+    const visitedCursors = new Set();
+    let invalidFollowers = false;
     let cursor = null;
     let errors = 0;
     while (!stopFlag) {
-      if (Date.now() < rateLimitedUntil) {
-        const s = Math.ceil((rateLimitedUntil - Date.now()) / 1000);
+      if (Date.now() < operation.rateLimitedUntil) {
+        const s = Math.ceil((operation.rateLimitedUntil - Date.now()) / 1000);
         progress(`被 X 限流，${s} 秒后自动继续…`);
         await nap(2000);
         continue;
       }
-      const vars = { userId: viewerId, count: 100, includePromotedContent: false };
       if (cursor) vars.cursor = cursor;
-      const url =
-        `${location.origin}/i/api/graphql/${qid}/Following?variables=${encodeURIComponent(JSON.stringify(vars))}` +
-        `&features=${encodeURIComponent(JSON.stringify(features))}`;
+      else delete vars.cursor;
+      templateParams.set('variables', JSON.stringify(vars));
+      templateParams.set('features', JSON.stringify(features));
+      const url = `${location.origin}/i/api/graphql/${qid}/${operation.name}?${templateParams}`;
       let res;
+      let data = null;
       const ac = new AbortController();
-      const t0 = Date.now();
-      const watch = setInterval(() => (stopFlag || Date.now() - t0 > 20000) && ac.abort(), 100);
+      const abort = () => ac.abort();
+      signal.addEventListener('abort', abort, { once: true });
+      const timeout = setTimeout(abort, 20000);
       try {
         res = await origFetch(url, { credentials: 'include', headers: apiHeaders(), signal: ac.signal });
+        if (res.status !== 429) data = await res.json();
       } catch {
-        res = null;
+        if (ac.signal.aborted) res = null;
       } finally {
-        clearInterval(watch);
+        clearTimeout(timeout);
+        signal.removeEventListener('abort', abort);
       }
       if (stopFlag) break;
       if (!res) {
@@ -270,22 +341,21 @@
         continue;
       }
       if (res.status === 429) {
-        markRateLimited(res.headers.get('x-rate-limit-reset'));
+        markRateLimited(operation, res.headers.get('x-rate-limit-reset'));
         continue;
       }
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {}
       if (!res.ok || !data || !data.data) {
+        const msg = (data && data.errors && data.errors[0] && data.errors[0].message) || '';
         // 接口编号过期（X 更新了）：重新找一次
         if ((res.status === 404 || res.status === 400) && !rediscovered) {
           rediscovered = true;
-          qid = await getQid(true);
-          continue;
+          const freshQid = await getQid(operation, true, signal);
+          if (freshQid) {
+            qid = freshQid;
+            continue;
+          }
         }
         // 缺少参数：按 X 的提示补上再试
-        const msg = (data && data.errors && data.errors[0] && data.errors[0].message) || '';
         const miss = msg.match(/cannot be null:\s*(.+)$/);
         if (miss && errors < 3) {
           errors++;
@@ -295,11 +365,24 @@
         return { ok: false, err: 'HTTP ' + res.status + (msg ? ' ' + msg.slice(0, 60) : '') };
       }
       errors = 0;
-      const changes = new Map();
-      const { raw, added } = addUsers(map, viewerId, data, changes);
+      const page = followers ? followersPage(data) : null;
+      if (followers && !page) return { ok: false, err: '无法读取关注者列表' };
+      const changes = followers ? null : new Map();
+      const { raw, added, invalid } = addUsers(map, viewerId, page ? page.items : data, changes);
       progress('快速读取中…', changes);
-      const next = bottomCursor(data);
-      if (!raw || !next || next === cursor || !added) return { ok: true, end: true };
+      const next = page ? page.cursor : bottomCursor(data);
+      if (page) {
+        invalidFollowers ||= invalid > 0 || raw < page.expected;
+        if (page.terminated || !next || (!raw && next === cursor)) {
+          if (invalidFollowers) return { ok: false, err: '有关注者资料无法读取' };
+          if (expectFollowerUsers && !map.size) return { ok: false, err: '接口返回空名单，但 X 页面有关注者' };
+          return { ok: true, end: true };
+        }
+        if (next === cursor || visitedCursors.has(next)) return { ok: false, err: '关注者分页停在重复位置' };
+        visitedCursors.add(cursor);
+      } else if (!raw || !next || next === cursor || !added) {
+        return { ok: true, end: true };
+      }
       // 不在两页之间加定时等待：标签页在后台时 Chrome 会把定时器拖慢到几十秒一次。
       // 每页请求本身约 0.4 秒，2000 多个关注约 50 次请求，远低于 X 每 15 分钟 500 次的限制
       cursor = next;
@@ -307,26 +390,35 @@
     return { ok: true, end: false };
   }
 
-  // ---------- 兜底模式：在关注页自动滚动 ----------
-  async function scrollScan(viewerId, map, progress) {
-    if (!lists.has(viewerId)) lists.set(viewerId, new Map());
-    const scrollMap = lists.get(viewerId);
+  // ---------- 兜底模式：在对应的列表页自动滚动 ----------
+  async function scrollScan(operation, viewerId, map, progress) {
+    const followers = operation.name === 'Followers';
+    const list = nativeList(operation, viewerId);
     const fastIds = new Set(map.keys());
-    lastPageEmpty[viewerId] = false;
+    list.empty = false;
     let last = -1;
     let idle = 0;
     let lastMergedSeq = -1;
+    let lastGeneration = list.generation;
     function mergeScrollResults() {
-      const changes = new Map();
-      if (respSeq === lastMergedSeq) return changes;
-      for (const [id, u] of scrollMap) {
+      const changes = followers ? null : new Map();
+      if (list.seq === lastMergedSeq) return changes;
+      if (lastGeneration !== list.generation) {
+        for (const id of map.keys()) if (!fastIds.has(id)) map.delete(id);
+        lastGeneration = list.generation;
+      }
+      for (const [id, u] of list.users) {
         if (!fastIds.has(id)) setScannedUser(map, u, changes);
       }
-      lastMergedSeq = respSeq;
+      lastMergedSeq = list.seq;
       return changes;
     }
     while (!stopFlag) {
-      if (Date.now() < rateLimitedUntil) {
+      if (followers && list.complete) {
+        progress('滚动读取中…', mergeScrollResults());
+        break;
+      }
+      if (Date.now() < operation.rateLimitedUntil) {
         progress('被 X 限流，稍后自动继续…', mergeScrollResults());
         await nap(2000);
         idle = 0;
@@ -336,28 +428,36 @@
         window.scrollBy(0, -1200);
         await nap(300);
       }
-      const seq = respSeq;
+      const seq = list.seq;
       const se = document.scrollingElement || document.documentElement;
       window.scrollTo(0, se.scrollHeight);
       const end = Date.now() + 2500;
-      while (!stopFlag && respSeq === seq && Date.now() < end) await sleep(100);
+      while (!stopFlag && list.seq === seq && Date.now() < end) await sleep(100);
       await nap(200);
-      const n = scrollMap.size;
+      const n = list.users.size;
       progress('滚动读取中…', mergeScrollResults());
       if (n !== last) {
         last = n;
         idle = 0;
       } else idle++;
-      if (lastPageEmpty[viewerId] && idle >= 2) break;
+      if (list.empty && idle >= 2) break;
       if (idle >= 5) break;
     }
     mergeScrollResults();
+    if (followers && list.complete && !stopFlag) {
+      // 完整的滚动结果来自同一轮页面请求，直接用它作为本次关注者快照。
+      map.clear();
+      for (const [id, user] of list.users) map.set(id, user);
+    }
+    return followers ? list.complete : list.empty;
   }
 
-  async function scan({ viewerId, reqId, allowScroll, expectTotal, scanToken }) {
+  async function scan({ viewerId, reqId, allowScroll, expectTotal, expectFollowerUsers, scanToken, direction }) {
     if (scanning) return post('scanDone', { reqId, error: '已在扫描中' });
     scanning = true;
     stopFlag = false;
+    scanController = new AbortController();
+    const operation = direction === 'followers' ? operations.Followers : operations.Following;
     const map = new Map();
     const progress = (note, changes) => post('progress', {
       scanToken, count: map.size, total: expectTotal, note,
@@ -366,21 +466,27 @@
     let mode = 'fast';
     let fastErr = null;
     let endReached = false;
-    const r = await fastScan(viewerId, map, progress);
-    if (r.ok) endReached = r.end;
-    else {
-      fastErr = r.err;
-      if (!allowScroll || stopFlag) {
-        scanning = false;
-        return post('scanDone', { reqId, needScroll: !stopFlag, fastErr, users: [...map.values()], aborted: stopFlag });
+    try {
+      const r = await fastScan(operation, viewerId, map, progress, scanController.signal, expectFollowerUsers);
+      if (r.ok) endReached = r.end;
+      else {
+        fastErr = r.err;
+        if (!allowScroll || stopFlag) {
+          return post('scanDone', {
+            reqId, needScroll: !stopFlag, fastErr, mode, endReached, users: [...map.values()], aborted: stopFlag,
+          });
+        }
+        mode = 'scroll';
+        progress('快速模式不可用，改为滚动读取…');
+        endReached = await scrollScan(operation, viewerId, map, progress);
       }
-      mode = 'scroll';
-      progress('快速模式不可用，改为滚动读取…');
-      await scrollScan(viewerId, map, progress);
-      endReached = !!lastPageEmpty[viewerId];
+      post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: endReached && !stopFlag, aborted: stopFlag });
+    } catch {
+      post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: false, aborted: stopFlag, error: '读取列表失败' });
+    } finally {
+      scanning = false;
+      scanController = null;
     }
-    scanning = false;
-    post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached, aborted: stopFlag });
   }
 
   // ---------- 取关 ----------
@@ -466,7 +572,10 @@
     if (e.source !== window || !e.data || e.data.source !== SRC_IN) return;
     const d = e.data;
     if (d.type === 'scan') scan({ ...d, viewerId: String(d.viewerId) });
-    else if (d.type === 'stopScan') stopFlag = true;
+    else if (d.type === 'stopScan') {
+      stopFlag = true;
+      scanController?.abort();
+    }
     else if (d.type === 'unfollow') unfollow(String(d.id)).then((r) => post('unfollowResult', { reqId: d.reqId, ...r }));
     else if (d.type === 'userProfile') userProfile(String(d.screenName)).then((r) => post('userProfileResult', { reqId: d.reqId, ...r }));
     else if (d.type === 'knownFollowers') knownFollowers(String(d.id)).then((r) => post('knownFollowersResult', { reqId: d.reqId, ...r }));

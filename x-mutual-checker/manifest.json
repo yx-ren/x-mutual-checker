@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "X 关注清单（本地版）",
-  "version": "1.9.3",
+  "version": "1.9.4",
   "description": "查看 X 上未回关的账号，按粉丝数从少到多排序，快速勾选后复查。非 X 官方产品。",
   "permissions": [
     "storage"

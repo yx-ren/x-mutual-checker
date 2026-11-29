@@ -111,7 +111,12 @@
   async function load() {
     const r = await chrome.storage.local.get(skey());
     return Object.assign(
-      { mutual: {}, unfollowers: {}, ignored: {}, counts: {}, nonFollowback: [], nonFollowbackObservations: {}, lastScanAt: 0, lastCount: 0, unknown: 0 },
+      {
+        mutual: {}, unfollowers: {}, ignored: {}, counts: {},
+        followingAccounts: null, followingAccountsComplete: false, followerAccounts: null, followerLastScanAt: 0,
+        followingFirstSeen: {}, followerFirstSeen: {},
+        nonFollowback: [], nonFollowbackObservations: {}, lastScanAt: 0, lastCount: 0, unknown: 0,
+      },
       r[skey()] || {}
     );
   }
@@ -128,11 +133,14 @@
   const save = (st = S.st) => chrome.storage.local.set({ [skey()]: st });
 
   // ---------- 状态 ----------
+  const TAB_NAMES = { following: '我关注的', followers: '关注我的', nfb: '未回关' };
   const S = {
     st: null,
-    tab: 'unf',
-    kind: 'real',
-    onlyBlue: { unf: true, nfb: false },
+    tab: 'nfb',
+    onlyBlue: { following: false, followers: false, nfb: false },
+    onlyFormerMutual: false,
+    onlyPendingFollowBack: false,
+    followReview: null,
     nfbSort: 'asc',
     q: '',
     sel: new Set(),
@@ -157,16 +165,19 @@
         h(
           'div',
           { class: 'xmf-head' },
-          h('div', null, h('div', { class: 'xmf-title' }, 'X 关注清单'), ref('sub', h('div', { class: 'xmf-sub' }))),
-          h('button', { class: 'xmf-x', title: '关闭', onclick: () => togglePanel(false) }, '×')
+          h('div', { class: 'xmf-heading' }, h('h2', { class: 'xmf-title' }, 'X 关注清单'), ref('sub', h('div', { class: 'xmf-sub' }))),
+          h(
+            'div', { class: 'xmf-head-actions' },
+            ref('scanBtn', h('button', { class: 'xmf-btn pri', onclick: () => startScan() }, '开始扫描')),
+            ref('stopBtn', h('button', { class: 'xmf-btn danger', hidden: true, onclick: () => stopScan() }, '停止扫描')),
+            h('button', { class: 'xmf-x', title: '关闭', 'aria-label': '关闭关注清单', onclick: () => togglePanel(false) }, '×')
+          )
         ),
-        h(
+        ref('scanNotice', h(
           'div',
-          { class: 'xmf-bar' },
-          ref('scanBtn', h('button', { class: 'xmf-btn pri', onclick: () => startScan() }, '开始扫描')),
-          ref('stopBtn', h('button', { class: 'xmf-btn danger', hidden: true, onclick: () => stopScan() }, '停止扫描')),
+          { class: 'xmf-bar', 'aria-live': 'polite', hidden: true },
           ref('prog', h('span', { class: 'xmf-prog' }))
-        ),
+        )),
         ref(
           'pwrap',
           h(
@@ -180,27 +191,12 @@
           )
         ),
         h(
-          'div',
-          { class: 'xmf-tabs' },
-          ref('tabUnf', h('button', { class: 'on', onclick: () => setTab('unf') }, '取关了我 ', ref('cUnf', h('b', null, '0')))),
-          ref('tabNfb', h('button', { onclick: () => setTab('nfb') }, '未回关 ', ref('cNfb', h('b', null, '0'))))
-        ),
-        ref(
-          'kinds',
-          h(
-            'div',
-            { class: 'xmf-kinds' },
-            ref('kindReal', h('button', { class: 'on', onclick: () => setKind('real') }, '真的取关 ', ref('cReal', h('b', null, '0')))),
-            ref(
-              'kindOdd',
-              h(
-                'button',
-                { onclick: () => setKind('odd'), title: '账号被 X 限制，或对方清空了关注，不是主动取关' },
-                '账号异常 ',
-                ref('cOdd', h('b', null, '0'))
-              )
-            )
-          )
+          'nav',
+          { class: 'xmf-tabs', 'aria-label': '名单视图' },
+          Object.entries(TAB_NAMES).map(([tab, label]) => ref(`tab_${tab}`, h(
+            'button', { 'aria-pressed': 'false', onclick: () => setTab(tab) },
+            `${label} `, ref(`count_${tab}`, h('b'))
+          )))
         ),
         h(
           'div',
@@ -230,9 +226,36 @@
             ),
             ' 仅蓝V'
           ),
+          ref('former', h(
+            'label', { hidden: true, title: '只看之前扫描中记录为互关的账号' },
+            h('input', {
+              type: 'checkbox',
+              onchange: (e) => {
+                S.onlyFormerMutual = e.target.checked;
+                resetPaging();
+                render();
+              },
+            }),
+            ' 曾互关'
+          )),
+          ref('pending', h(
+            'label', { hidden: true },
+            h('input', {
+              type: 'checkbox',
+              onchange: (e) => {
+                S.onlyPendingFollowBack = e.target.checked;
+                S.followReview = null;
+                S.sel.clear();
+                resetPaging();
+                render();
+              },
+            }),
+            ' 待回关'
+          )),
           h('input', {
             class: 'xmf-q',
-            placeholder: '搜索名称 / 用户名',
+            placeholder: '搜索名称 / 用户名', 'aria-label': '搜索名称或用户名',
+            autocomplete: 'off', spellcheck: 'false',
             oninput: (e) => {
               S.q = e.target.value.trim().toLowerCase();
               resetPaging();
@@ -268,7 +291,7 @@
               'button',
               {
                 class: 'xmf-btn sm',
-                title: '按当前筛选和排序勾选，跳过缺少当前排序数据的账号',
+                title: '按当前筛选和排序勾选',
                 onclick: () => selectFirstAccounts(limit),
               },
               `选前 ${limit} 人`
@@ -292,20 +315,33 @@
           )
         ),
         ref('list', h('div', { class: 'xmf-list' })),
-        h(
+        ref('foot', h(
           'div',
           { class: 'xmf-foot' },
-          h(
+          ref('selectAllLabel', h(
             'label',
             null,
             ref('all', h('input', { type: 'checkbox', onchange: (e) => selectAll(e.target.checked) })),
             ' 全选'
-          ),
+          )),
           ref('selN', h('span', { class: 'xmf-seln' })),
+          ref('resetBtn', h('button', { class: 'xmf-btn sm', onclick: () => {
+            S.followReview = null;
+            selectUsers([]);
+          } }, '重置')),
           h('div', { class: 'xmf-sp' }),
-          h('button', { class: 'xmf-btn', onclick: () => exportCsv() }, '导出CSV'),
-          ref('bulkBtn', h('button', { class: 'xmf-btn danger', onclick: () => bulkUnfollow() }, '取关选中'))
-        )
+          ref('bulkBtn', h('button', { class: 'xmf-btn danger', onclick: () => bulkUnfollow() }, '取关')),
+          ref('reviewBtn', h('button', { class: 'xmf-btn pri', onclick: startFollowReview }, '逐个回关'))
+        )),
+        ref('review', h('div', { class: 'xmf-foot xmf-review', hidden: true },
+          ref('reviewStatus', h('span', { class: 'xmf-review-status', 'aria-live': 'polite' })),
+          ref('reviewLink', h('a', { class: 'xmf-btn pri', target: '_blank', rel: 'noopener' }, '在 X 确认')),
+          ref('reviewNext', h('button', { class: 'xmf-btn', onclick: nextFollowReview }, '下一位')),
+          h('button', { class: 'xmf-btn sm', onclick: () => {
+            S.followReview = null;
+            updateFoot();
+          } }, '结束')
+        ))
       )
     )
   );
@@ -452,13 +488,18 @@
   root.prepend(buildDock());
 
   function setProg(t) {
-    R.prog.textContent = t || '';
+    const status = t || '';
+    if (R.prog.textContent !== status) R.prog.textContent = status;
+    R.scanNotice.hidden = !status;
   }
 
   function togglePanel(force) {
     const show = force === undefined ? R.panel.hidden : force;
     R.panel.hidden = !show;
-    if (!show && R.card) hideCard(true);
+    if (!show && R.card) {
+      hideCard(true);
+      closeRowMenu();
+    }
     R.dock.classList.toggle('open', show);
     if (show) {
       CNT.stopped = false;
@@ -469,10 +510,11 @@
   }
 
   function setTab(t) {
+    if (S.tab === t) return;
     S.tab = t;
+    S.followReview = null;
     S.sel.clear();
-    R.tabUnf.classList.toggle('on', t === 'unf');
-    R.tabNfb.classList.toggle('on', t === 'nfb');
+    if (!S.scanning && !S.bulk) setProg('');
     resetPaging();
     render();
   }
@@ -486,19 +528,30 @@
   }
   const isReal = (u) => accountState(u) === 'real';
 
-  function setKind(k) {
-    S.kind = k;
-    S.sel.clear();
-    R.kindReal.classList.toggle('on', k === 'real');
-    R.kindOdd.classList.toggle('on', k === 'odd');
-    resetPaging();
-    render();
+  function accountList(tab) {
+    const st = S.st;
+    if (tab === 'following') return st.followingAccounts || [];
+    if (tab === 'followers') return st.followerAccounts || [];
+    return st.nonFollowback.filter((u) => !st.ignored[u.id]);
+  }
+
+  const reviewingFollowers = () => S.tab === 'followers' && S.onlyPendingFollowBack;
+  const selectableView = () => S.tab === 'nfb' || reviewingFollowers();
+
+  function selectionPool(tab) {
+    const accounts = accountList(tab);
+    if (tab !== 'followers' || !S.onlyPendingFollowBack) return accounts;
+    const { followingAccounts, followingAccountsComplete } = S.st;
+    const followingIds = new Set((followingAccounts || []).map((u) => u.id));
+    return accounts.filter((u) =>
+      /^[a-z0-9_]+$/i.test(u.screen_name || '') && !followingIds.has(u.id) &&
+      u.following !== true && (u.following === false || followingAccountsComplete));
   }
 
   function baseList(tab) {
-    const st = S.st;
-    const src = tab === 'unf' ? Object.values(st.unfollowers) : st.nonFollowback;
-    return src.filter((u) => !st.ignored[u.id] && (!S.onlyBlue[tab] || u.blue));
+    const onlyFormer = tab === 'nfb' && S.onlyFormerMutual;
+    return selectionPool(tab).filter((u) =>
+      (!S.onlyBlue[tab] || u.blue) && (!onlyFormer || S.st.mutual[u.id] || S.st.unfollowers[u.id]));
   }
 
   function nonFollowbackDuration(id) {
@@ -512,12 +565,11 @@
 
   function currentList() {
     let list = baseList(S.tab);
-    if (S.tab === 'unf') list = list.filter((u) => (S.kind === 'odd' ? !isReal(u) : isReal(u)));
     if (S.q)
       list = list.filter(
         (u) => (u.name || '').toLowerCase().includes(S.q) || (u.screen_name || '').toLowerCase().includes(S.q)
       );
-    if (S.tab === 'unf') return list.sort((a, b) => (b.detectedAt || 0) - (a.detectedAt || 0));
+    if (S.tab !== 'nfb') return list.sort((a, b) => (b.firstSeenAt || 0) - (a.firstSeenAt || 0));
     const direction = S.nfbSort.endsWith('desc') ? -1 : 1;
     return list.sort((a, b) => {
       const aValue = nfbSortValue(a);
@@ -541,51 +593,48 @@
   function render() {
     updateBadge();
     if (!S.st || R.panel.hidden) return;
+    closeRowMenu();
     const st = S.st;
-    const handle = getMyHandle();
-    R.sub.textContent =
-      (handle ? '@' + handle + ' · ' : '') +
-      (st.lastScanAt ? `上次扫描 ${fmtDate(st.lastScanAt)} · 关注 ${st.lastCount}` : '还没扫描过');
-    const unfAll = baseList('unf');
-    const realN = unfAll.filter(isReal).length;
-    R.cUnf.textContent = realN;
-    R.cReal.textContent = realN;
-    R.cOdd.textContent = unfAll.length - realN;
-    R.kinds.hidden = S.tab !== 'unf';
-    R.cNfb.textContent = baseList('nfb').length;
-    R.blue.checked = S.onlyBlue[S.tab];
-    R.nfbSort.hidden = S.tab !== 'nfb';
-    R.quickSelect.hidden = S.tab !== 'nfb';
-
-    let hint = '';
-    if (S.tab === 'unf') {
-      if (!st.lastScanAt) hint = '首次使用：先扫描一次，记录下当前和你互关的人。以后再扫描，就会列出“曾经互关、后来取关了你”的账号。';
-      else if (!Object.keys(st.unfollowers).length)
-        hint = `已记录 ${Object.keys(st.mutual).length} 个互关账号作为基线。目前没发现取关你的人，隔几天再扫一次。想马上清理可以看“未回关”。`;
-      else if (S.kind === 'odd')
-        hint =
-          '这些账号曾经和你互关，现在不再关注你，但不是主动取关：「账号受限」是被 X 限制了（主页显示「此账号暂时受限」），「关注数为 0」是对方清空了全部关注，通常也是账号出了问题。账号恢复后可能会重新关注你，一般不用急着取关。';
-    } else {
-      const all = st.nonFollowback.filter((u) => !st.ignored[u.id]);
-      hint = `你关注了、但目前没有关注你的账号（包括从来没回关的）：共 ${all.length} 个，其中蓝V ${all.filter((u) => u.blue).length} 个。${S.onlyBlue.nfb ? '当前只显示蓝V，取消勾选“仅蓝V”可看全部。' : ''}`;
+    const nfb = S.tab === 'nfb';
+    const lastScanAt = S.tab === 'followers' ? st.followerLastScanAt : st.lastScanAt;
+    R.sub.textContent = lastScanAt ? `上次扫描 ${fmtDate(lastScanAt).slice(5)}` : '尚未扫描';
+    R.scanBtn.title = S.tab === 'followers' ? '扫描关注我的账号' : '扫描我关注的账号';
+    for (const tab of Object.keys(TAB_NAMES)) {
+      const active = S.tab === tab;
+      R[`tab_${tab}`].classList.toggle('on', active);
+      R[`tab_${tab}`].setAttribute('aria-pressed', String(active));
     }
-    if (st.lastScanAt) hint += ' 结果已保存，打开面板就能看，不用每次都重新扫描。';
-    if (st.lastCount && st.unknown > st.lastCount * 0.5)
-      hint += ' ⚠ 有大量账号无法判断是否关注你，X 可能改了接口，结果可能不准。';
+    R.count_following.textContent = st.followingAccounts?.length ?? (st.lastCount || '');
+    R.count_followers.textContent = st.followerAccounts?.length ?? '';
+    R.count_nfb.textContent = baseList('nfb').length;
+    R.blue.checked = S.onlyBlue[S.tab];
+    R.former.hidden = !nfb;
+    R.pending.hidden = S.tab !== 'followers';
+    R.nfbSort.hidden = !nfb;
+    R.quickSelect.hidden = !selectableView();
+    R.foot.hidden = !selectableView();
+    const hint = reviewingFollowers() && st.followerAccounts && !st.followingAccountsComplete
+      ? '这里只显示已确认的账号。完整扫描「我关注的」后可核对更多。'
+      : nfb && st.lastCount && st.unknown > st.lastCount * 0.5 ? '部分账号的回关状态无法确认。' : '';
     R.hint.textContent = hint;
     R.hint.hidden = !hint;
 
     const list = currentList();
     S.list = list;
-    const ids = new Set(list.map((u) => u.id));
+    const ids = new Set(selectionPool(S.tab).map((u) => u.id));
     for (const id of [...S.sel]) if (!ids.has(id)) S.sel.delete(id);
 
     const shown = list.slice(0, S.limit || PAGE);
     S.shown = shown;
     rowMeta.clear();
+    const observed = S.tab === 'followers' ? st.followerAccounts : nfb ? st.lastScanAt || st.nonFollowback.length : st.followingAccounts;
+    const emptyText = !observed ? `扫描后查看${TAB_NAMES[S.tab]}名单`
+      : reviewingFollowers() ? '没有符合条件的待回关账号'
+      : S.tab === 'followers' && !st.followerAccounts.length ? '未发现关注者'
+      : '没有符合条件的账号';
     const kids = shown.length
       ? shown.map(row)
-      : [h('div', { class: 'xmf-empty' }, st.lastScanAt ? '没有符合条件的账号' : '点击“开始扫描”')];
+      : [h('div', { class: 'xmf-empty' }, emptyText)];
     if (list.length > shown.length)
       kids.push(
         h(
@@ -608,23 +657,42 @@
 
   function updateFoot() {
     const list = S.list || [];
+    const visibleSelected = list.filter((u) => S.sel.has(u.id)).length;
     R.selN.textContent = S.sel.size ? `已选 ${S.sel.size}` : '';
-    R.all.checked = list.length > 0 && S.sel.size === list.length;
-    R.all.disabled = S.scanning;
-    R.bulkBtn.disabled = S.scanning;
-    const disabled = S.bulk || S.scanning || !list.some((u) => Number.isFinite(nfbSortValue(u)));
+    R.all.checked = list.length > 0 && visibleSelected === list.length;
+    R.all.indeterminate = visibleSelected > 0 && visibleSelected < list.length;
+    R.all.disabled = S.bulk || !list.length;
+    R.resetBtn.disabled = S.bulk || (!S.sel.size && !S.followReview);
+    R.bulkBtn.disabled = S.scanning || (!S.bulk && !visibleSelected);
+    R.bulkBtn.hidden = S.tab !== 'nfb' || (!S.sel.size && !S.bulk);
+    R.reviewBtn.hidden = !reviewingFollowers() || !!S.followReview || !S.sel.size;
+    R.reviewBtn.disabled = S.scanning || !visibleSelected;
+    const disabled = S.bulk || !list.some(canQuickSelect);
     for (const button of R.quickSelect.querySelectorAll('button')) button.disabled = disabled;
     R.customCount.disabled = disabled;
+    const review = S.followReview;
+    const candidate = review?.candidates[review.index];
+    R.review.hidden = !reviewingFollowers() || !candidate;
+    if (candidate) {
+      R.reviewStatus.textContent = `${review.index + 1} / ${review.candidates.length} · @${candidate.screen_name}`;
+      R.reviewLink.href = '/' + candidate.screen_name;
+      R.reviewNext.hidden = review.index + 1 === review.candidates.length;
+    } else {
+      R.reviewLink.removeAttribute('href');
+    }
   }
 
   function metaText(u) {
     const parts = [
       u.followers != null ? fmtNum(u.followers) + ' 粉丝' : '粉丝数未知',
     ];
-    if (u.detectedAt) parts.push('发现于 ' + fmtDate(u.detectedAt));
     if (S.tab === 'nfb') {
       const duration = nonFollowbackDuration(u.id);
       if (Number.isFinite(duration)) parts.push(formatNonFollowbackDuration(duration));
+    } else if (u.firstSeenAt) {
+      const first = new Date(u.firstSeenAt);
+      const year = first.getFullYear() === new Date().getFullYear() ? '' : `${first.getFullYear()} 年 `;
+      parts.push(`首次记录 ${year}${first.getMonth() + 1} 月 ${first.getDate()} 日`);
     }
     return parts.join(' · ');
   }
@@ -639,31 +707,36 @@
   }
 
   function stateTag(u) {
-    if (S.tab !== 'unf') return null;
+    if (S.tab === 'following' && u.followedBy != null)
+      return h('span', { class: 'xmf-chip' }, u.followedBy ? '互关' : '未回关');
+    if (S.tab !== 'nfb' || !(S.st.mutual[u.id] || S.st.unfollowers[u.id])) return null;
     const st = accountState(u);
     if (st === 'restricted')
       return h('span', { class: 'xmf-tag warn', title: 'X 已限制该账号，主页会显示「此账号暂时受限」' }, '账号受限');
     if (st === 'cleared') return h('span', { class: 'xmf-tag', title: '对方现在不关注任何人，可能是账号被处理或清空了关注' }, '关注数为 0');
-    return null;
+    return S.onlyFormerMutual ? null : h('span', { class: 'xmf-chip' }, '曾互关');
   }
 
   function row(u) {
     const status = S.rowStatus[u.id];
+    const nfb = S.tab === 'nfb';
     const meta = h('span', null, metaText(u));
     rowMeta.set(u.id, { el: meta, u });
     return h(
       'div',
       { class: 'xmf-row' },
-      h('input', {
+      selectableView() ? h('input', {
         type: 'checkbox',
+        value: u.id,
+        'aria-label': `勾选 @${u.screen_name}`,
         checked: S.sel.has(u.id),
-        disabled: S.scanning,
+        disabled: S.bulk,
         onchange: (e) => {
           e.target.checked ? S.sel.add(u.id) : S.sel.delete(u.id);
           updateFoot();
         },
-      }),
-      h('img', { class: 'xmf-av', 'data-uid': u.id, src: u.avatar || '', loading: 'lazy', decoding: 'async', alt: '' }),
+      }) : null,
+      h('img', { class: 'xmf-av', 'data-uid': u.id, src: u.avatar || null, width: 32, height: 32, loading: 'lazy', decoding: 'async', alt: '' }),
       h(
         'div',
         { class: 'xmf-info' },
@@ -672,9 +745,9 @@
           { class: 'xmf-name' },
           h('span', { class: 'xmf-nm', 'data-uid': u.id }, u.name || u.screen_name),
           u.blue ? h('span', { class: 'xmf-badge' + (u.verifiedType === 'Business' ? ' gold' : ''), title: '已认证' }, '✓') : null,
+          h('a', { class: 'xmf-handle', 'data-uid': u.id, href: '/' + u.screen_name, target: '_blank', rel: 'noopener' }, '@' + u.screen_name),
           stateTag(u)
         ),
-        h('a', { class: 'xmf-handle', 'data-uid': u.id, href: '/' + u.screen_name, target: '_blank', rel: 'noopener' }, '@' + u.screen_name),
         h(
           'div',
           { class: 'xmf-meta' },
@@ -682,13 +755,48 @@
           status ? h('span', { class: 'xmf-rs' + (status.err ? ' err' : '') }, ' · ' + status.text) : null
         )
       ),
-      h(
+      nfb ? h(
         'div',
         { class: 'xmf-acts' },
-        h('button', { class: 'xmf-btn sm danger', disabled: S.bulk || S.scanning, onclick: () => unfollowSingle(u) }, '取关'),
-        h('button', { class: 'xmf-btn sm', disabled: S.scanning, title: '以后不再显示', onclick: () => ignore(u) }, '忽略')
-      )
+        h('button', {
+          class: 'xmf-row-menu', title: '账号操作', 'aria-label': `账号操作 @${u.screen_name}`,
+          'aria-expanded': 'false', 'aria-controls': 'x-follow-list-row-menu',
+          disabled: S.bulk || S.scanning, onclick: (e) => openRowMenu(e.currentTarget, u),
+        }, '⋯')
+      ) : null
     );
+  }
+
+  let rowMenuAnchor = null;
+  R.menu = h('div', { class: 'xmf-menu', id: 'x-follow-list-row-menu', popover: 'auto', 'aria-label': '账号操作' });
+  root.append(R.menu);
+  R.menu.addEventListener('toggle', (e) => {
+    if (e.newState === 'closed' && rowMenuAnchor) closeRowMenu();
+  });
+
+  function closeRowMenu() {
+    if (R.menu.matches(':popover-open')) R.menu.hidePopover();
+    rowMenuAnchor?.setAttribute('aria-expanded', 'false');
+    rowMenuAnchor = null;
+  }
+
+  function openRowMenu(anchor, u) {
+    if (rowMenuAnchor === anchor && R.menu.matches(':popover-open')) return closeRowMenu();
+    closeRowMenu();
+    hideCard(true);
+    rowMenuAnchor = anchor;
+    anchor.setAttribute('aria-expanded', 'true');
+    R.menu.replaceChildren(
+      h('button', { onclick: () => { closeRowMenu(); ignore(u); } }, '忽略'),
+      h('button', { class: 'danger', onclick: () => { closeRowMenu(); unfollowSingle(u); } }, '取关')
+    );
+    R.menu.showPopover();
+    const rect = anchor.getBoundingClientRect();
+    const menu = R.menu.getBoundingClientRect();
+    const left = Math.max(8, Math.min(rect.right - menu.width, window.innerWidth - menu.width - 8));
+    const top = rect.bottom + menu.height + 12 > window.innerHeight ? rect.top - menu.height - 4 : rect.bottom + 4;
+    Object.assign(R.menu.style, { left: `${left}px`, top: `${Math.max(8, top)}px` });
+    R.menu.firstElementChild.focus();
   }
 
   // ---------- 悬停卡片：鼠标停在头像 / 名字 / @用户名上，弹出和 X 一样的个人信息小卡片 ----------
@@ -762,11 +870,11 @@
         'div',
         { class: 'xmf-hc-top' },
         h('a', { href: url, target: '_blank', rel: 'noopener' }, h('img', { class: 'xmf-hc-av', src: bigAvatar(u.avatar), alt: '' })),
-        h(
+        S.tab === 'nfb' ? h(
           'button',
           {
             class: 'xmf-hc-follow',
-            disabled: S.bulk,
+            disabled: S.bulk || S.scanning,
             onclick: () => {
               hideCard(true);
               unfollowSingle(u);
@@ -774,7 +882,7 @@
           },
           h('span', { class: 'on' }, '正在关注'),
           h('span', { class: 'off' }, '取消关注')
-        )
+        ) : null
       ),
       h(
         'div',
@@ -835,6 +943,7 @@
   R.card.addEventListener('mouseleave', () => hideCard());
   root.append(R.card);
   R.list.addEventListener('mouseover', (e) => {
+    if (rowMenuAnchor) return;
     const t = e.target.closest && e.target.closest('[data-uid]');
     if (!t || t.contains(e.relatedTarget)) return;
     const m = rowMeta.get(t.dataset.uid);
@@ -849,21 +958,54 @@
     if (!t || t.contains(e.relatedTarget)) return;
     hideCard();
   });
-  R.list.addEventListener('scroll', () => hideCard(true), { passive: true });
+  R.list.addEventListener('scroll', () => {
+    hideCard(true);
+    closeRowMenu();
+  }, { passive: true });
 
   function selectAll(on) {
-    selectUsers(on ? S.list || currentList() : []);
+    const ids = new Set(S.sel);
+    for (const u of S.list || []) {
+      if (on) ids.add(u.id);
+      else ids.delete(u.id);
+    }
+    setSelection(ids);
   }
 
+  const canQuickSelect = (u) => S.tab !== 'nfb' || Number.isFinite(nfbSortValue(u));
+
   function selectFirstAccounts(limit) {
-    const users = currentList().filter((u) => Number.isFinite(nfbSortValue(u))).slice(0, limit);
+    if (!Number.isSafeInteger(limit) || limit < 1) return;
+    const users = (S.list || []).filter(canQuickSelect).slice(0, limit);
     R.list.scrollTop = 0;
     selectUsers(users);
   }
 
   function selectUsers(users) {
-    S.sel = new Set(users.map((u) => u.id));
-    render();
+    setSelection(new Set(users.map((u) => u.id)));
+  }
+
+  function setSelection(ids) {
+    S.sel = ids;
+    for (const checkbox of R.list.querySelectorAll('.xmf-row input[type="checkbox"]')) {
+      checkbox.checked = S.sel.has(checkbox.value);
+    }
+    updateFoot();
+  }
+
+  function startFollowReview() {
+    if (S.scanning || !reviewingFollowers()) return;
+    const candidates = currentList().filter((u) => S.sel.has(u.id));
+    if (!candidates.length) return;
+    S.followReview = { candidates, index: 0 };
+    updateFoot();
+    R.reviewLink.focus();
+  }
+
+  function nextFollowReview() {
+    S.followReview.index++;
+    updateFoot();
+    R.reviewLink.focus();
   }
 
   async function ignore(u) {
@@ -906,7 +1048,8 @@
     txt += ` · 用时 ${fmtDur(el)}`;
     if (total && count > 20 && count < total) txt += ` · 预计还要 ${fmtDur((el / count) * (total - count))}`;
     R.ptext.textContent = txt;
-    R.scanCounts.textContent = `已确认未回关 ${SC.confirmed.size} 人 · 本次新发现 ${SC.newCount} 人`;
+    R.scanCounts.hidden = SC.direction === 'followers';
+    if (!R.scanCounts.hidden) R.scanCounts.textContent = `已确认未回关 ${SC.confirmed.size} 人 · 本次新发现 ${SC.newCount} 人`;
     setFabProgress(total ? pct : null, count);
     if (SC.note) setProg(SC.note);
   }
@@ -945,33 +1088,42 @@
     if (S.scanning || S.bulk) return;
     const handle = getMyHandle();
     if (!handle) return setProg('没识别到你的账号，等页面加载完再试');
-    const target = '/' + handle + '/following';
-    const onFollowingPage = location.pathname.toLowerCase() === target.toLowerCase();
+    const tab = S.tab;
+    const direction = tab === 'followers' ? 'followers' : 'following';
+    const target = `/${handle}/${direction}`;
+    const onListPage = location.pathname.toLowerCase().replace(/\/$/, '') === target.toLowerCase();
     const token = ++SC.token;
     // 进度条的总数：用上次扫描的关注数估算，在自己主页上能读到准确值
-    const domTotal = readFollowingCount(handle);
+    const domTotal = readRelationshipCount(handle, direction);
+    const savedTotal = direction === 'followers' ? S.st.followerAccounts?.length : S.st.lastCount;
+    const expectFollowerUsers = direction === 'followers' && (
+      domTotal > 0 || (onListPage && !!document.querySelector('[data-testid="UserCell"]'))
+    );
+    S.followReview = null;
     Object.assign(SC, {
-      t0: Date.now(), count: 0, total: domTotal || S.st.lastCount || 0, note: '',
+      direction, expectFollowerUsers, t0: Date.now(), count: 0, total: domTotal || savedTotal || 0, note: '',
       confirmed: new Set(), newCount: 0, previous: new Set(S.st.nonFollowback.map((u) => u.id)),
     });
     setScanningUI(true);
-    setProg('正在读取关注列表…');
+    setProg(direction === 'followers' ? '正在读取关注我的账号…' : '正在读取我关注的账号…');
     drawProgress();
     // 快速模式在任何页面都能用；只有快速模式失败时才需要去关注页滚动
-    const r = await callPage('scan', { viewerId, allowScroll: onFollowingPage, expectTotal: SC.total, scanToken: token });
+    const r = await callPage('scan', {
+      viewerId, direction, allowScroll: onListPage, expectTotal: SC.total, expectFollowerUsers, scanToken: token,
+    });
     if (token !== SC.token) return; // 已经被强制停止，结果作废
     SC.token++;
     if (r.needScroll) {
       setScanningUI(false);
-      sessionStorage.setItem(AUTO_SCAN_KEY, '1');
-      setProg('快速模式不可用（' + (r.fastErr || '未知原因') + '），正在打开关注页改用滚动读取…');
+      sessionStorage.setItem(AUTO_SCAN_KEY, tab);
+      setProg(`快速模式不可用（${r.fastErr || '未知原因'}），正在打开${TAB_NAMES[direction]}列表…`);
       setTimeout(() => (location.href = target), 800);
       return;
     }
     R.stopBtn.disabled = true;
     clearInterval(SC.timer);
     try {
-      await finishScan(r, Date.now() - SC.t0);
+      await finishScan(r, direction);
     } catch {
       setProg('扫描结果保存失败，已保留上次名单');
     } finally {
@@ -979,31 +1131,34 @@
     }
   }
 
-  function readFollowingCount(handle) {
-    const a = document.querySelector(`a[href="/${handle}/following" i]`);
+  function readRelationshipCount(handle, direction) {
+    const a = document.querySelector(`a[href="/${handle}/${direction}" i]`);
     const m = a && a.textContent.replace(/[,\s]/g, '').match(/^(\d+)/);
     return m ? Number(m[1]) : 0;
   }
 
-  async function finishScan(r, elapsed) {
-    if (r.error) return setProg(r.error);
+  async function finishScan(r, direction) {
+    if (r.error) return setProg(direction === 'followers' ? `${r.error}，已保留上次名单` : r.error);
     if (r.total) SC.total = r.total;
     const users = r.users || [];
-    if (!users.length) return setProg(r.aborted ? '已停止，还没读到数据' : '没抓到关注数据，刷新页面后再试');
-    const mutualN = users.filter((u) => u.followedBy === true).length;
-    if (users.length >= 20 && mutualN === 0)
-      return setProg('读取到的数据里看不出谁关注了你，X 可能改了接口，本次结果未保存，请把这个提示告诉开发者');
+    if (direction === 'followers' && !users.length && !r.aborted && (
+      SC.expectFollowerUsers || document.querySelector('[data-testid="UserCell"]') &&
+        location.pathname.toLowerCase().replace(/\/$/, '') === `/${getMyHandle()}/followers`.toLowerCase()
+    )) return setProg('未能读取 X 页面上的关注者，已保留上次名单');
+    if (!users.length && (!r.endReached || r.aborted))
+      return setProg(r.aborted ? '已停止，还没读到数据' : direction === 'followers'
+        ? `未能读取关注者${r.fastErr ? `（${r.fastErr}）` : ''}，已保留上次名单`
+        : '没有读到名单，请重试');
+    if (direction === 'following' && users.length >= 20 && !users.some((u) => u.followedBy === true))
+      return setProg('无法确认回关状态，已保留上次名单');
     const partial = !!r.aborted;
-    const added = await applyScan(users, r.endReached && !partial, partial);
-    const nfbN = users.filter((u) => u.followedBy === false).length;
-    const modeTxt = r.mode === 'fast' ? '快速模式' : '滚动模式' + (r.fastErr ? '，快速模式不可用：' + r.fastErr : '');
-    setProg(
-      (partial ? `已停止，已保存读取到的 ${users.length} 个关注` : `扫描完成：关注 ${users.length}`) +
-        `（互关 ${mutualN}，未回关 ${nfbN}），新发现 ${added} 个取关你的账号。用时 ${fmtDur(elapsed)}（${modeTxt}）` +
-        (!partial && !r.endReached ? '。⚠ 可能没读到底，如果关注数和主页上差很多，请再扫一次' : '')
-    );
+    const endReached = !!r.endReached && !partial;
+    if (direction === 'followers') await applyFollowerScan(users, endReached);
+    else await applyScan(users, endReached, partial);
+    setProg(partial ? `已停止，已保存读取到的 ${users.length} 人` :
+      endReached ? `扫描完成 · 读取 ${users.length} 人` :
+      `扫描未完成 · 已读取 ${users.length} 人 · 保留未读的旧记录`);
     window.scrollTo(0, 0);
-    if (added) setTab('unf');
   }
 
   function stopScan() {
@@ -1024,19 +1179,44 @@
     }, 3000);
   }
 
+  function mergeAccounts(previous, users, firstSeen, endReached, now) {
+    const recorded = new Map((previous || []).map((u) => [u.id, u]));
+    const updated = endReached ? new Map() : new Map(recorded);
+    for (const u of users) {
+      const { id, name, screen_name, avatar, followers, blue, verifiedType, followedBy, following, followingCount, interstitial } = u;
+      const previousRecord = recorded.get(id);
+      const firstSeenAt = firstSeen[id] ?? previousRecord?.firstSeenAt ?? now;
+      firstSeen[id] = firstSeenAt;
+      updated.set(id, {
+        id, name, screen_name, avatar, followers, blue, verifiedType, followedBy, following, followingCount, interstitial,
+        firstSeenAt, bio: previousRecord?.bio,
+      });
+    }
+    return [...updated.values()];
+  }
+
+  async function applyFollowerScan(users, endReached) {
+    const st = await load();
+    const now = Date.now();
+    st.followerAccounts = mergeAccounts(st.followerAccounts, users.map((u) => ({ ...u, followedBy: true })), st.followerFirstSeen, endReached, now);
+    st.followerLastScanAt = now;
+    await save(st);
+    S.st = st;
+  }
+
   async function applyScan(users, endReached, partial) {
     const st = await load();
     const now = Date.now();
     applyCountCache(st, users);
     const cur = new Map(users.map((u) => [u.id, u]));
-    let added = 0;
+    st.followingAccounts = mergeAccounts(st.followingAccounts, cur.values(), st.followingFirstSeen, endReached, now);
+    st.followingAccountsComplete = endReached;
 
     // 曾经互关、现在仍在我的关注里、但对方已不再关注我 => 取关了我
     for (const id of Object.keys(st.mutual)) {
       const u = cur.get(id);
       if (u && u.followedBy === false && !st.unfollowers[id]) {
         st.unfollowers[id] = { ...u, detectedAt: now };
-        added++;
       }
     }
     for (const id of Object.keys(st.unfollowers)) {
@@ -1071,7 +1251,6 @@
     }
     await save(st);
     S.st = st;
-    return added;
   }
 
   // ---------- 取关 ----------
@@ -1091,6 +1270,7 @@
       delete st.unfollowers[u.id];
       delete st.mutual[u.id];
       st.nonFollowback = st.nonFollowback.filter((x) => x.id !== u.id);
+      if (st.followingAccounts) st.followingAccounts = st.followingAccounts.filter((x) => x.id !== u.id);
       st.lastCount = Math.max(0, st.lastCount - 1);
       S.sel.delete(u.id);
       delete S.rowStatus[u.id];
@@ -1136,33 +1316,8 @@
     }
     if (!(fail >= 3 && ok === 0)) setProg(`取关完成：成功 ${ok}，失败 ${fail}${S.stopBulk ? '（已手动停止）' : ''}`);
     S.bulk = false;
-    R.bulkBtn.textContent = '取关选中';
+    R.bulkBtn.textContent = '取关';
     render();
-  }
-
-  function exportCsv() {
-    const list = currentList();
-    if (!list.length) return setProg('当前列表为空');
-    const STATE_TEXT = { real: '真的取关', restricted: '账号受限', cleared: '关注数为0' };
-    const rows = [['名称', '用户名', '主页', '粉丝数', '蓝V', '状态', '发现时间']].concat(
-      list.map((u) => [
-        u.name,
-        '@' + u.screen_name,
-        location.origin + '/' + u.screen_name,
-        u.followers,
-        u.blue ? '是' : '否',
-        S.tab === 'unf' ? STATE_TEXT[accountState(u)] : '未回关',
-        u.detectedAt ? fmtDate(u.detectedAt) : '',
-      ])
-    );
-    const csv = '﻿' + rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
-    const a = h('a', {
-      href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })),
-      download: `x-${S.tab === 'unf' ? '取关了我' : '未回关'}-${fmtDate(Date.now()).slice(0, 10)}.csv`,
-    });
-    document.body.append(a);
-    a.click();
-    a.remove();
   }
 
   // ---------- 启动 ----------
@@ -1196,10 +1351,12 @@
       openPanel();
     }
 
-    if (sessionStorage.getItem(AUTO_SCAN_KEY)) {
+    const autoScanTab = sessionStorage.getItem(AUTO_SCAN_KEY);
+    if (autoScanTab) {
       sessionStorage.removeItem(AUTO_SCAN_KEY);
+      if (Object.hasOwn(TAB_NAMES, autoScanTab)) S.tab = autoScanTab;
       openPanel();
-      setProg('等待关注列表加载…');
+      setProg('正在等待名单加载…');
       await waitFor('[data-testid="UserCell"]', 15000);
       await sleep(1000);
       startScan();
