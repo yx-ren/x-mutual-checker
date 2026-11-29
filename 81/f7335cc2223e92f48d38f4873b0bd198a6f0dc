@@ -1,0 +1,25 @@
+使用说明.txt
+  s_d117580dd706ee::t_c7a47a4f7167ca 1
+x-mutual-checker/content.js
+  s_d117580dd706ee::t_50a2d00b004a04 120,129-142
+x-mutual-checker/inject.js
+  s_d117580dd706ee::t_d30a407fe71c70 405-414,426
+x-mutual-checker/manifest.json
+  s_d117580dd706ee::t_c7a47a4f7167ca 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "81f7335cc2223e92f48d38f4873b0bd198a6f0dc",
+  "prompts": {},
+  "sessions": {
+    "s_d117580dd706ee": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a220a5-5c5d-7041-8215-2ce207017579",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "meixue <renyunxiang.ryx@antgroup.com>"
+    }
+  }
+}
