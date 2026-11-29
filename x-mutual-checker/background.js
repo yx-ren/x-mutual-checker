@@ -1,3 +1,5 @@
+importScripts('background-scan.js');
+
 // 兜底取关：接口取关失败时，在后台标签页打开对方主页，由 content.js 自动点击“取消关注”
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === 'unfollowViaTab') {

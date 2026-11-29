@@ -419,7 +419,9 @@
       if (!handle) continue;
       const key = handle.toLowerCase();
       if (byHandle.has(key)) continue;
-      const action = row.querySelector('button[aria-label]')?.getAttribute('aria-label') || '';
+      const button = row.querySelector('button[aria-label]');
+      const action = button?.getAttribute('aria-label')?.trim() || '';
+      const buttonText = button?.textContent.trim() || '';
       const user = {
         id: 'handle:' + key,
         screen_name: handle,
@@ -428,8 +430,8 @@
         followers: null,
         blue: !!row.querySelector('[aria-label="Verified account" i], [aria-label="认证账号"], [aria-label="認證帳號"]'),
         followedBy: true,
-        following: /^(?:Unfollow|取消关注|取消關注)\s+@/i.test(action) ? true
-          : /^(?:Follow|关注|關注)\s+@/i.test(action) ? false : null,
+        following: /^(?:Unfollow|取消关注|取消關注)\s+@/i.test(action) || /^(?:Following|正在关注|正在關注)$/i.test(buttonText) ? true
+          : /^(?:Follow(?: back)?|关注|關注|回关|回關)\s+@/i.test(action) || /^(?:Follow(?: back)?|关注|關注|回关|回關)$/i.test(buttonText) ? false : null,
       };
       map.set(user.id, user);
       byHandle.add(key);
@@ -437,9 +439,16 @@
   }
 
   async function scrollRenderedFollowers(viewerId, map, progress) {
-    const scroller = document.scrollingElement || document.documentElement;
+    const list = renderedFollowerRows()[0]?.closest('ul');
+    let scroller = document.scrollingElement || document.documentElement;
+    for (let ancestor = list?.parentElement; ancestor && ancestor !== document.body; ancestor = ancestor.parentElement) {
+      if (ancestor.scrollHeight > ancestor.clientHeight && /^(auto|scroll|overlay)$/.test(getComputedStyle(ancestor).overflowY)) {
+        scroller = ancestor;
+        break;
+      }
+    }
     const seenHandles = new Set([...map.values()].map((u) => u.screen_name.toLowerCase()));
-    window.scrollTo(0, 0);
+    scroller.scrollTo({ top: 0, behavior: 'instant' });
     await nap(300);
     let idle = 0;
     while (!stopFlag && idle < 4) {
@@ -449,7 +458,7 @@
       progress('正在读取 X 页面上的关注者…');
       const previousTop = scroller.scrollTop;
       const bottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
-      if (!bottom) window.scrollBy(0, Math.max(100, Math.floor(scroller.clientHeight * 0.65)));
+      if (!bottom) scroller.scrollBy({ top: Math.max(100, Math.floor(scroller.clientHeight * 0.65)), behavior: 'instant' });
       await nap(bottom ? 650 : 180);
       idle = previousTop === scroller.scrollTop && map.size === previousCount ? idle + 1 : 0;
     }

@@ -71,7 +71,7 @@
 #x-follow-list-root .xmf-dock.open .xmf-fab-tip, #x-follow-list-root .xmf-dock.dragging .xmf-fab-tip { opacity: 0; }
 
 /* 关注清单与行操作菜单 */
-#x-follow-list-root :is(.xmf-panel, .xmf-menu) {
+#x-follow-list-root .xmf-panel {
   --bg: #fcfbf8;
   --fg: #24221d;
   --muted: #625e55;
@@ -92,7 +92,7 @@
   background: var(--bg);
   color: var(--fg);
 }
-#x-follow-list-root.xmf-dark :is(.xmf-panel, .xmf-menu) {
+#x-follow-list-root.xmf-dark .xmf-panel {
   --bg: #181715;
   --fg: #f1ede5;
   --muted: #b2aa9e;
@@ -130,15 +130,13 @@
 #x-follow-list-root .xmf-title { font-size: 15px; font-weight: 700; line-height: 20px; margin: 0; }
 #x-follow-list-root .xmf-sub { color: var(--muted); font-size: 11px; line-height: 15px; overflow-wrap: anywhere; }
 #x-follow-list-root .xmf-head-actions { display: flex; align-items: center; gap: 5px; flex: none; }
-#x-follow-list-root :is(.xmf-x, .xmf-row-menu) {
+#x-follow-list-root .xmf-x {
   display: grid; place-items: center; flex: none; width: 28px; height: 28px;
   margin: 0; padding: 0; border: 0; border-radius: 6px;
   background: transparent; color: var(--muted); font: inherit; line-height: 1; cursor: pointer;
 }
 #x-follow-list-root .xmf-x { font-size: 20px; }
-#x-follow-list-root .xmf-row-menu { font-size: 18px; }
-#x-follow-list-root :is(.xmf-x, .xmf-row-menu):not(:disabled):hover,
-#x-follow-list-root .xmf-row-menu[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
+#x-follow-list-root .xmf-x:hover { background: var(--hover); color: var(--fg); }
 
 #x-follow-list-root .xmf-bar { padding: 0 var(--panel-padding) 7px; }
 #x-follow-list-root .xmf-prog { color: var(--muted); font-size: 11px; line-height: 15px; overflow-wrap: anywhere; }
@@ -161,10 +159,10 @@
 #x-follow-list-root .xmf-btn.danger { color: var(--danger); border-color: var(--danger-line); }
 #x-follow-list-root .xmf-btn.danger:not(:disabled):hover { background: var(--danger-bg); }
 #x-follow-list-root .xmf-btn.sm { min-height: 26px; padding-inline: 7px; font-size: 11px; }
-#x-follow-list-root :is(.xmf-btn, .xmf-row-menu, .xmf-menu button):disabled { opacity: .5; cursor: default; }
+#x-follow-list-root .xmf-btn:disabled { opacity: .5; cursor: default; }
 
 #x-follow-list-root .xmf-tabs {
-  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px;
   margin: 0 var(--panel-padding); padding: 3px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--chrome);
 }
@@ -186,7 +184,7 @@
 #x-follow-list-root .xmf-tools {
   display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 8px var(--panel-padding) 7px;
 }
-#x-follow-list-root :is(.xmf-tools, .xmf-foot) label {
+#x-follow-list-root .xmf-tools label {
   display: flex; align-items: center; gap: 4px; min-height: 27px; color: var(--muted);
   font-size: 11px; white-space: nowrap; cursor: pointer;
 }
@@ -202,16 +200,15 @@
 #x-follow-list-root .xmf-q { flex: 1 1 110px; min-width: 110px; }
 #x-follow-list-root .xmf-sort { max-width: 100%; }
 #x-follow-list-root .xmf-count { width: 64px; }
+#x-follow-list-root .xmf-quick-select {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 0 var(--panel-padding) 7px;
+}
+#x-follow-list-root .xmf-custom-select { display: flex; align-items: center; gap: 4px; margin: 0 0 0 auto; }
 #x-follow-list-root .xmf-hint {
   margin: 0 var(--panel-padding) 7px; padding-left: 7px; border-left: 2px solid var(--warm-line);
   color: var(--warm); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere;
 }
 #x-follow-list-root .xmf-hint:empty { display: none; }
-#x-follow-list-root .xmf-quick-select {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 0 var(--panel-padding) 7px;
-}
-#x-follow-list-root .xmf-custom-select { display: flex; align-items: center; gap: 4px; margin: 0 0 0 auto; }
-
 #x-follow-list-root .xmf-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); }
 #x-follow-list-root .xmf-empty { padding: 26px var(--panel-padding); text-align: center; color: var(--muted); font-size: 12px; }
 #x-follow-list-root .xmf-row {
@@ -236,24 +233,6 @@
 #x-follow-list-root .xmf-meta { color: var(--muted); font-size: 11px; line-height: 15px; overflow-wrap: anywhere; }
 #x-follow-list-root .xmf-rs { color: var(--warm); }
 #x-follow-list-root .xmf-rs.err { color: var(--danger); }
-#x-follow-list-root .xmf-acts { display: flex; align-items: center; flex: none; }
-#x-follow-list-root .xmf-row .xmf-row-menu:not(:disabled):hover,
-#x-follow-list-root .xmf-row .xmf-row-menu[aria-expanded="true"] { background: var(--line); }
-
-#x-follow-list-root .xmf-menu {
-  position: fixed; inset: auto; margin: 0; min-width: 118px; max-width: calc(100vw - 24px);
-  max-height: calc(100dvh - 24px); overflow: auto; overscroll-behavior: contain; padding: 4px;
-  border: 1px solid var(--control-line); border-radius: 8px; box-shadow: var(--shadow);
-}
-#x-follow-list-root .xmf-menu:popover-open { display: grid; gap: 2px; }
-#x-follow-list-root .xmf-menu button {
-  min-height: 28px; padding: 4px 8px; margin: 0; border: 0; border-radius: 4px;
-  background: transparent; color: var(--fg); font: inherit; font-size: 12px; text-align: start; cursor: pointer;
-}
-#x-follow-list-root .xmf-menu button:not(:disabled):hover { background: var(--hover); }
-#x-follow-list-root .xmf-menu button.danger { color: var(--danger); }
-#x-follow-list-root .xmf-menu button.danger:not(:disabled):hover { background: var(--danger-bg); }
-
 #x-follow-list-root .xmf-foot {
   display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
   padding: 7px var(--panel-padding); border-top: 1px solid var(--line); background: var(--chrome);
@@ -281,9 +260,8 @@
 #x-follow-list-root.xmf-dark .xmf-tag.warn { color: #ffc35a; }
 #x-follow-list-root .xmf-panel .xmf-tag.warn { background: var(--warm-bg); color: var(--warm); border-color: var(--warm-line); }
 
-#x-follow-list-root .xmf-panel :is(button, input, select, a):focus-visible,
-#x-follow-list-root .xmf-menu button:focus-visible { outline: 2px solid var(--warm-focus); outline-offset: 1px; }
-#x-follow-list-root :is(.xmf-more, .xmf-menu button):focus-visible { outline-offset: -2px; }
+#x-follow-list-root .xmf-panel :is(button, input, select, a):focus-visible { outline: 2px solid var(--warm-focus); outline-offset: 1px; }
+#x-follow-list-root .xmf-more:focus-visible { outline-offset: -2px; }
 @keyframes x-follow-list-in { from { opacity: 0; transform: translateY(3px); } }
 @keyframes x-follow-list-indet { 0% { transform: translateX(-100%); } 100% { transform: translateX(340%); } }
 @media (max-width: 560px) {
@@ -314,19 +292,6 @@
 #x-follow-list-root .xmf-hc-top { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px; }
 #x-follow-list-root .xmf-hc-av { display: block; width: 64px; height: 64px; border-radius: 50%; object-fit: cover; background: var(--line); }
 #x-follow-list-root .xmf-hc-av:hover { filter: brightness(.9); }
-/* 「正在关注」按钮，悬停变成红色「取消关注」，和 X 一样 */
-#x-follow-list-root .xmf-hc-follow {
-  min-width: 102px; height: 36px; padding: 0 16px; margin: 0; border-radius: 999px; cursor: pointer;
-  border: 1px solid #cfd9de; background: transparent; color: var(--fg);
-  font: 700 15px/1 inherit; font-family: inherit; transition: background .15s, color .15s, border-color .15s;
-}
-#x-follow-list-root.xmf-dark .xmf-hc-follow { border-color: #536471; }
-#x-follow-list-root .xmf-hc-follow .off { display: none; }
-#x-follow-list-root .xmf-hc-follow:not(:disabled):hover { color: #f4212e; border-color: #fdc9ce; background: rgba(244,33,46,.1); }
-#x-follow-list-root.xmf-dark .xmf-hc-follow:not(:disabled):hover { border-color: #67070f; }
-#x-follow-list-root .xmf-hc-follow:not(:disabled):hover .on { display: none; }
-#x-follow-list-root .xmf-hc-follow:not(:disabled):hover .off { display: inline; }
-#x-follow-list-root .xmf-hc-follow:disabled { opacity: .5; cursor: default; }
 #x-follow-list-root .xmf-hc-name { display: flex; align-items: center; gap: 2px; margin-top: 4px; font-weight: 700; font-size: 17px; line-height: 24px; }
 #x-follow-list-root .xmf-hc-name a:hover { text-decoration: underline; }
 #x-follow-list-root .xmf-hc-name .xmf-badge { width: 18px; height: 18px; font-size: 11px; margin-left: 2px; }
