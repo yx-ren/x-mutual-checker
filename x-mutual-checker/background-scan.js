@@ -1,4 +1,4 @@
-// 名单页兜底读取。调用方保留在当前标签页，临时标签页只读 X 网页。
+// 「我关注的」名单页兜底。调用方保留在当前标签页，临时标签页只读 X 网页。
 const BG_SCAN_PREFIX = 'xmf_scan_job_';
 const workerScanKey = (id) => 'xmf_scan_worker_' + id;
 
@@ -10,8 +10,7 @@ async function closeScanTab(scan) {
   try {
     const tab = await chrome.tabs.get(scan.worker);
     const url = tab.pendingUrl || tab.url;
-    const unfocusedWorker = scan.workerWindow === tab.windowId && !(await chrome.windows.get(tab.windowId)).focused;
-    if ((!tab.active || unfocusedWorker) && (!url || url === 'about:blank' || url === scan.url))
+    if (!tab.active && (!url || url === 'about:blank' || url === scan.url))
       await chrome.tabs.remove(scan.worker);
   } catch {}
 }
@@ -30,28 +29,18 @@ async function startBackgroundScan(key, msg, sender) {
   const origin = new URL(sender.url).origin;
   const { direction } = msg;
   if (!/^https:\/\/(?:x|twitter)\.com$/.test(origin) ||
-      !['following', 'followers'].includes(direction) ||
-      !new RegExp(`^/[a-z0-9_]{1,15}/${direction}$`, 'i').test(msg.target) ||
+      direction !== 'following' ||
+      !/^\/[a-z0-9_]{1,15}\/following$/i.test(msg.target) ||
       typeof msg.viewerId !== 'string' || !/^\d+$/.test(msg.viewerId)) return { ok: false };
 
   const url = new URL(msg.target, origin);
-  // Chrome 会暂停未激活标签页的部分渲染。关注者名单需要一个可渲染的标签页。
-  const workerWindow = direction === 'followers'
-    ? await chrome.windows.create({ url: 'about:blank', type: 'popup', focused: false, width: 900, height: 760 })
-    : null;
-  const worker = workerWindow
-    ? (await chrome.tabs.query({ windowId: workerWindow.id }))[0]
-    : await chrome.tabs.create({ windowId: sender.tab.windowId, url: 'about:blank', active: false });
-  if (!worker?.id) {
-    if (workerWindow) await chrome.windows.remove(workerWindow.id).catch(() => {});
-    return { ok: false };
-  }
+  const worker = await chrome.tabs.create({ windowId: sender.tab.windowId, url: 'about:blank', active: false });
+  if (!worker?.id) return { ok: false };
   const scan = {
-    job: msg.job, owner: sender.tab.id, worker: worker.id, workerWindow: workerWindow?.id, url: url.href,
+    job: msg.job, owner: sender.tab.id, worker: worker.id, url: url.href,
     settings: {
       viewerId: msg.viewerId, direction,
       expectTotal: Number.isFinite(msg.expectTotal) ? Math.max(0, msg.expectTotal) : 0,
-      expectFollowerUsers: !!msg.expectFollowerUsers,
     },
   };
   try {
@@ -73,12 +62,6 @@ async function handleBackgroundScan(msg, sender) {
     if (!key) return { ok: false };
     const { [key]: scan } = await chrome.storage.session.get(key);
     if (scan?.worker !== sender.tab.id || sender.url !== scan.url) return { ok: false };
-    if (scan.workerWindow && !scan.stopping) {
-      try {
-        await chrome.tabs.setZoomSettings(scan.worker, { mode: 'automatic', scope: 'per-tab' });
-        await chrome.tabs.setZoom(scan.worker, 0.25);
-      } catch {}
-    }
     return { ok: true, job: scan.job, ...scan.settings, stopping: !!scan.stopping };
   }
   const key = backgroundJobKey(msg.job);

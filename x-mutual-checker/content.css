@@ -240,8 +240,6 @@
 #x-follow-list-root .xmf-seln { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 #x-follow-list-root .xmf-seln:empty { display: none; }
 #x-follow-list-root .xmf-sp { flex: 1; }
-#x-follow-list-root .xmf-review-status { flex: 1 0 100%; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
-#x-follow-list-root .xmf-review a { display: inline-flex; align-items: center; text-decoration: none; }
 #x-follow-list-root .xmf-more {
   display: block; width: 100%; min-height: 32px; padding: 5px var(--panel-padding); margin: 0; border: 0;
   background: transparent; color: var(--warm); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;

@@ -5,8 +5,9 @@
   const SRC_IN = 'x-follow-list-content';
   const SRC_OUT = 'x-follow-list-page';
   const OPEN_PARAM = 'x_follow_list_open';
+  const FOLLOWER_SCAN_KEY = 'x_follow_list_foreground_scan';
   const BACKGROUND_SCAN_TIMEOUT = 180000;
-  const DELAY_MIN = 3000; // 批量取关间隔（毫秒），别调太小，避免被 X 风控
+  const DELAY_MIN = 3000; // 批量操作间隔（毫秒）
   const DELAY_MAX = 7000;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -57,6 +58,15 @@
     if (document.querySelector('main [data-testid="editProfileButton"], main a[href="/settings/profile"]'))
       return location.pathname.match(/^\/([a-z0-9_]+)\/?$/i)?.[1] ?? null;
     return null;
+  }
+
+  function followerScanPath() {
+    const handle = getMyHandle();
+    return handle ? `/${handle}/followers` : null;
+  }
+
+  function isOnListPage(path) {
+    return !!path && location.pathname.replace(/\/$/, '').toLowerCase() === path.toLowerCase();
   }
 
   async function waitFor(sel, ms) {
@@ -221,6 +231,7 @@
         ...user, ...saved, id, followerOrder: followerOrder++,
         followers: saved?.followers ?? user.followers,
         following: user.following,
+        followRequestSent: user.followRequestSent,
       });
     }
     stored.relationships = [...rows.values()];
@@ -244,6 +255,12 @@
     return navigator.locks ? navigator.locks.request(skey(id), change) : change();
   }
 
+  function withRelationshipWork(id, mode, run, busyMessage) {
+    if (!navigator.locks) return run();
+    return navigator.locks.request(`${skey(id)}_work`, { mode, ifAvailable: true },
+      (lock) => lock ? run() : setProg(busyMessage));
+  }
+
   // ---------- 状态 ----------
   const TAB_NAMES = { nfb: '未回关我', followback: '待我回关' };
   const scanDirection = () => S.tab === 'nfb' ? 'following' : 'followers';
@@ -251,7 +268,6 @@
     st: null,
     tab: 'nfb',
     onlyBlue: false,
-    followReview: null,
     sort: 'fans-asc',
     q: '',
     sel: new Set(),
@@ -273,7 +289,6 @@
     S.st = fixZeroCounts(stored);
     S.onlyBlue = preferences[key] === true;
     S.sel.clear();
-    S.followReview = null;
     S.rowStatus = {};
     hideCard(true);
     resetPaging();
@@ -351,7 +366,7 @@
             })),
             ' 仅蓝 V'
           ),
-          h('input', {
+          ref('query', h('input', {
             class: 'xmf-q',
             placeholder: '搜索 @用户名', 'aria-label': '搜索用户名',
             autocomplete: 'off', spellcheck: 'false',
@@ -360,8 +375,8 @@
               resetPaging();
               render();
             },
-          }),
-          h('select', {
+          })),
+          ref('sort', h('select', {
             class: 'xmf-sort', 'aria-label': '排序',
             onchange: (e) => {
               S.sort = e.target.value;
@@ -372,7 +387,7 @@
           h('option', { value: 'fans-asc' }, '粉丝从少到多'),
           h('option', { value: 'fans-desc' }, '粉丝从多到少'),
           h('option', { value: 'seen-desc' }, '首次记录从晚到早'),
-          h('option', { value: 'seen-asc' }, '首次记录从早到晚'))
+          h('option', { value: 'seen-asc' }, '首次记录从早到晚')))
         ),
         ref('hint', h('div', { class: 'xmf-hint' })),
         ref('quickSelect', h(
@@ -409,17 +424,7 @@
           { class: 'xmf-foot', hidden: true },
           ref('selN', h('span', { class: 'xmf-seln' })),
           h('div', { class: 'xmf-sp' }),
-          ref('bulkBtn', h('button', { class: 'xmf-btn danger', onclick: () => bulkUnfollow(), hidden: true }, '取关')),
-          ref('reviewBtn', h('button', { class: 'xmf-btn pri', onclick: startFollowReview, hidden: true }, '回关'))
-        )),
-        ref('review', h('div', { class: 'xmf-foot xmf-review', hidden: true },
-          ref('reviewStatus', h('span', { class: 'xmf-review-status', 'aria-live': 'polite' })),
-          ref('reviewLink', h('a', {
-            class: 'xmf-btn pri', target: '_blank', rel: 'noopener',
-            onclick: (e) => { if (!isCurrentViewer()) e.preventDefault(); },
-          }, '在 X 确认')),
-          ref('reviewNext', h('button', { class: 'xmf-btn', onclick: nextFollowReview }, '下一位')),
-          h('button', { class: 'xmf-btn sm', onclick: finishFollowReview }, '结束')
+          ref('bulkBtn', h('button', { class: 'xmf-btn', onclick: () => bulkChange(), hidden: true }))
         ))
       )
     )
@@ -587,11 +592,11 @@
   }
 
   function setTab(t) {
-    if (S.tab === t) return;
+    if (S.tab === t || S.bulk) return;
     S.tab = t;
     hideCard(true);
-    S.followReview = null;
     S.sel.clear();
+    S.rowStatus = {};
     if (!S.scanning && !S.bulk) setProg(scanSummary(S.st.scans[scanDirection()]));
     resetPaging();
     render();
@@ -619,7 +624,7 @@
     return (st.followerAccounts || []).filter((u) =>
       /^[a-z0-9_]+$/i.test(u.screen_name || '') && !followingIds.has(u.id) &&
       !(u.id.startsWith('handle:') && followingHandles.has(u.screen_name.toLowerCase())) &&
-      u.following !== true && (u.following === false || st.followingAccountsComplete));
+      u.following !== true && !u.followRequestSent && (u.following === false || st.followingAccountsComplete));
   }
 
   function nonFollowbackDuration(id) {
@@ -658,11 +663,14 @@
     const nfb = S.tab === 'nfb';
     const lastScanAt = st.scans[scanDirection()]?.completeAt;
     R.sub.textContent = lastScanAt ? `上次完整扫描 ${fmtDate(lastScanAt).slice(5)}` : '尚未完整扫描';
-    R.scanBtn.title = nfb ? '只读取我关注的账号' : '只读取关注我的账号';
+    R.scanBtn.textContent = nfb || isOnListPage(followerScanPath()) ? '开始扫描' : '打开关注者页扫描';
+    R.scanBtn.title = nfb ? '只读取我关注的账号' : '在当前标签页滚动读取关注者';
+    R.scanBtn.disabled = S.bulk;
     for (const tab of Object.keys(TAB_NAMES)) {
       const active = S.tab === tab;
       R[`tab_${tab}`].classList.toggle('on', active);
       R[`tab_${tab}`].setAttribute('aria-pressed', String(active));
+      R[`tab_${tab}`].disabled = S.bulk;
     }
     const accounts = accountList(S.tab);
     R.count_nfb.textContent = (nfb ? accounts : accountList('nfb')).length;
@@ -711,29 +719,20 @@
 
   function updateFoot() {
     const nfb = S.tab === 'nfb';
-    const pending = S.tab === 'followback';
-    const review = pending ? S.followReview : null;
-    const candidate = review?.candidates[review.index];
+    const action = nfb ? '取关' : '回关';
     const selected = S.sel.size;
     const hidden = selected - (S.list || []).filter((u) => S.sel.has(u.id)).length;
-    const quickDisabled = S.bulk || !!candidate || !S.list?.length;
+    const quickDisabled = S.bulk || !S.list?.length;
     R.customCount.disabled = quickDisabled;
     for (const button of R.quickSelect.querySelectorAll('button')) button.disabled = quickDisabled;
-    R.resetSelection.disabled = S.bulk || !!candidate || !selected;
+    R.resetSelection.disabled = S.bulk || !selected;
     R.selN.textContent = selected ? `已选 ${selected}${hidden > 0 ? ` · 筛选外 ${hidden}` : ''}` : '';
-    R.bulkBtn.hidden = !nfb || (!selected && !S.bulk);
-    R.bulkBtn.disabled = S.scanning;
-    R.reviewBtn.hidden = !pending || !selected || !!candidate;
-    R.reviewBtn.disabled = S.scanning || S.bulk;
-    R.foot.hidden = R.bulkBtn.hidden && R.reviewBtn.hidden;
-    R.review.hidden = !candidate;
-    if (candidate) {
-      R.reviewStatus.textContent = `${review.index + 1} / ${review.candidates.length} · @${candidate.screen_name}`;
-      R.reviewLink.href = '/' + candidate.screen_name;
-      R.reviewNext.hidden = review.index + 1 === review.candidates.length;
-    } else {
-      R.reviewLink.removeAttribute('href');
-    }
+    R.bulkBtn.hidden = !selected && !S.bulk;
+    R.bulkBtn.disabled = S.scanning || (S.bulk && S.stopBulk);
+    R.bulkBtn.textContent = S.bulk ? (S.stopBulk ? '正在停止…' : `停止${action}`) : action;
+    R.bulkBtn.classList.toggle('pri', !nfb && !S.bulk);
+    R.bulkBtn.classList.toggle('danger', nfb || S.bulk);
+    R.foot.hidden = R.bulkBtn.hidden;
   }
 
   function metaText(u) {
@@ -771,7 +770,7 @@
   }
 
   function row(u) {
-    const status = S.tab === 'nfb' ? S.rowStatus[u.id] : null;
+    const status = S.rowStatus[u.id];
     const meta = h('span', null, metaText(u));
     rowMeta.set(u.id, { el: meta, u });
     return h(
@@ -782,7 +781,7 @@
         value: u.id,
         'aria-label': `勾选 @${u.screen_name}`,
         checked: S.sel.has(u.id),
-        disabled: S.bulk || !!S.followReview,
+        disabled: S.bulk,
         onchange: (e) => {
           e.target.checked ? S.sel.add(u.id) : S.sel.delete(u.id);
           updateFoot();
@@ -978,7 +977,7 @@
   R.list.addEventListener('scroll', () => hideCard(true), { passive: true });
 
   function selectFirstAccounts(limit) {
-    if (S.bulk || S.followReview || !Number.isSafeInteger(limit) || limit < 1) return;
+    if (S.bulk || !Number.isSafeInteger(limit) || limit < 1) return;
     S.sel = new Set((S.list || []).slice(0, limit).map((u) => u.id));
     R.list.scrollTop = 0;
     render();
@@ -987,36 +986,6 @@
   function selectedAccounts() {
     const byId = new Map(accountList(S.tab).map((u) => [u.id, u]));
     return [...S.sel].map((id) => byId.get(id)).filter(Boolean);
-  }
-
-  function openReviewCandidate() {
-    updateFoot();
-    R.reviewLink.focus();
-    window.open(R.reviewLink.href, '_blank', 'noopener');
-  }
-
-  function startFollowReview() {
-    if (S.scanning || S.bulk || S.tab !== 'followback' || !isCurrentViewer()) return;
-    const candidates = selectedAccounts();
-    if (!candidates.length) return;
-    hideCard(true);
-    S.followReview = { candidates, index: 0 };
-    render();
-    openReviewCandidate();
-  }
-
-  function nextFollowReview() {
-    const review = S.followReview;
-    if (!review || review.index + 1 >= review.candidates.length || !isCurrentViewer()) return;
-    review.index++;
-    openReviewCandidate();
-  }
-
-  function finishFollowReview() {
-    const review = S.followReview;
-    if (review && review.index + 1 === review.candidates.length) S.sel.clear();
-    S.followReview = null;
-    render();
   }
 
   // ---------- 粉丝数缓存：扫描时读到的粉丝数保存 7 天，下次兜底模式缺数据时直接用 ----------
@@ -1133,19 +1102,11 @@
       window.postMessage({ source: SRC_IN, type: 'stopScan' }, location.origin);
     });
     for (let i = 0; i < 40 && !getViewerId() && !stopping; i++) await sleep(500);
-    if (!stopping && !settings.stopping && getViewerId() === settings.viewerId && settings.expectTotal > 0 && !hasVisibleFollowers()) {
-      chrome.runtime.sendMessage({
-        type: 'xmfBackgroundScanProgress', job: workerJob,
-        progress: { count: 0, total: settings.expectTotal, note: '等待 X 名单页加载…' },
-      }).catch(() => {});
-      const readyBy = Date.now() + 12000;
-      while (!stopping && getViewerId() === settings.viewerId && !hasVisibleFollowers() && Date.now() < readyBy) await sleep(400);
-    }
     const result = stopping || settings.stopping ? { aborted: true, users: [] }
       : getViewerId() !== settings.viewerId ? { accountChanged: true }
       : await callPage('scan', {
         viewerId: settings.viewerId, direction: settings.direction, allowScroll: true, nativeOnly: true,
-        expectTotal: settings.expectTotal, expectFollowerUsers: settings.expectFollowerUsers, scanToken: 1,
+        expectTotal: settings.expectTotal, scanToken: 1,
       });
     await chrome.runtime.sendMessage({
       type: 'xmfBackgroundScanDone', job: workerJob,
@@ -1165,12 +1126,13 @@
         ...previous, ...user, id,
         followers: user.followers ?? previous?.followers,
         following: user.following ?? previous?.following,
+        followRequestSent: user.followRequestSent ?? previous?.followRequestSent,
       });
     }
     return { ...fallback, error: null, fastErr: fallback.error || fallback.fastErr, users: [...users.values()] };
   }
 
-  async function startScan() {
+  async function startScan(resume = null) {
     if (S.scanning || S.bulk) return;
     if (!(await syncViewer())) {
       if (!S.scanning && !S.bulk) setProg('当前登录账号还未就绪，请刷新 X 页面后再试');
@@ -1179,9 +1141,30 @@
     if (S.scanning || S.bulk) return;
     const id = viewerId;
     const direction = scanDirection();
+    if (resume && (direction !== 'followers' || id !== resume.id || !isOnListPage(resume.target))) return;
+    const followerTarget = direction === 'followers' ? resume?.target ?? followerScanPath() : null;
+    if (direction === 'followers' && !followerTarget)
+      return setProg('暂未识别出你的个人资料入口，等 X 页面加载后再试');
+    if (followerTarget && !isOnListPage(followerTarget)) {
+      try {
+        sessionStorage.setItem(FOLLOWER_SCAN_KEY, JSON.stringify({
+          id, target: followerTarget, selection: [...S.sel], sort: S.sort, query: R.query.value,
+        }));
+        setProg('正在打开关注者页…');
+        location.assign(followerTarget);
+      } catch {
+        setProg('无法打开关注者页，请重试');
+      }
+      return;
+    }
+    return withRelationshipWork(id, 'shared', () => scanAccount(id, direction, followerTarget), '这个账号正在执行批量操作');
+  }
+
+  async function scanAccount(id, direction, followerTarget) {
+    if (S.scanning || S.bulk || !isCurrentViewer(id)) return;
+    if (followerTarget && !isOnListPage(followerTarget)) return setProg('请在本人关注者页开始扫描');
     const run = crypto.randomUUID();
     const token = ++SC.token;
-    S.followReview = null;
     Object.assign(SC, { id, run, t0: Date.now(), stopping: false, note: '', direction: null, background: null });
     setScanningUI(true);
     R.stopBtn.disabled = true;
@@ -1190,14 +1173,11 @@
         st.scans[direction] = { id: run, at: SC.t0, completeAt: st.scans[direction]?.completeAt || 0 };
       });
       if (!state) return;
-      const handle = getMyHandle();
-      const target = handle ? `/${handle}/${direction}` : null;
-      const onListPage = !!target && location.pathname.toLowerCase().replace(/\/$/, '') === target.toLowerCase();
+      const handle = followerTarget ? followerTarget.split('/')[1] : getMyHandle();
       const domTotal = handle ? readRelationshipCount(handle, direction) : 0;
-      const savedTotal = direction === 'followers' ? state.followerAccounts?.length : state.lastCount;
-      const expectFollowerUsers = direction === 'followers' && (domTotal > 0 || onListPage && hasVisibleFollowers());
+      const expectFollowerUsers = !!followerTarget && (domTotal > 0 || hasVisibleFollowers());
       Object.assign(SC, {
-        direction, count: 0, total: domTotal || savedTotal || 0, confirmed: new Set(),
+        direction, count: 0, total: domTotal || (followerTarget ? 0 : state.lastCount), confirmed: new Set(),
         newCount: 0, previous: new Set(state.nonFollowback.map((u) => u.id)),
       });
       R.stopBtn.disabled = false;
@@ -1205,14 +1185,14 @@
       drawProgress();
 
       let result = await callPage('scan', {
-        viewerId: id, direction, allowScroll: false,
+        viewerId: id, direction, allowScroll: !!followerTarget, nativeOnly: !!followerTarget, listPath: followerTarget,
         expectTotal: SC.total, expectFollowerUsers, scanToken: token,
       });
       if (token !== SC.token) return;
-      if (result.needScroll && target && !SC.stopping && id === getViewerId()) {
+      if (direction === 'following' && result.needScroll && handle && !SC.stopping && id === getViewerId()) {
         setProg('正在后台读取 X 名单页…');
         SC.note = '正在后台读取 X 名单页…';
-        const fallback = await scanInBackground(target, { viewerId: id, direction, expectTotal: SC.total, expectFollowerUsers });
+        const fallback = await scanInBackground(`/${handle}/following`, { viewerId: id, direction, expectTotal: SC.total });
         result = mergeScanResults(result, fallback);
       }
       if (token !== SC.token) return;
@@ -1222,7 +1202,8 @@
         setProg('账号已切换，本次扫描已停止');
         return;
       }
-      const outcome = scanOutcome(result, direction, expectFollowerUsers || !!result.visibleUsers, domTotal);
+      const outcome = scanOutcome(result, direction,
+        expectFollowerUsers || !!result.visibleUsers || !!followerTarget && isOnListPage(followerTarget) && hasVisibleFollowers(), domTotal);
       const updated = await changeAccountState(id, (st) => {
         const scan = st.scans[direction];
         if (scan?.id !== run || token !== SC.token) return false;
@@ -1262,7 +1243,8 @@
       return { state: 'failed', reason: 'X 显示有账号，但未读到名单' };
     if (following && users.length >= 20 && !users.some((u) => u.followedBy === true))
       return { state: 'failed', reason: '无法确认回关状态' };
-    const reason = result.aborted || SC.stopping ? '已停止'
+    const reason = result.pageChanged ? '已离开关注者页'
+      : result.aborted || SC.stopping ? '已停止'
       : result.needScroll ? '请打开 X 个人资料页后重试'
       : result.mode === 'rendered' ? 'X 网页未确认名单末尾'
       : result.fastErr || '未读到名单末尾';
@@ -1319,6 +1301,7 @@
       updated.set(id, {
         id, name, screen_name, avatar, followers, blue, verifiedType, followedBy, following, followingCount, interstitial,
         firstSeenAt, bio: previousRecord?.bio,
+        followRequestSent: following !== true && (u.followRequestSent ?? previousRecord?.followRequestSent),
       });
     }
     return [...updated.values()];
@@ -1390,26 +1373,16 @@
     }
   }
 
-  // ---------- 取关 ----------
+  // ---------- 取关与回关 ----------
   function isCurrentViewer(id = viewerId) {
     if (id === viewerId && id === getViewerId()) return true;
     setProg('账号已切换，请重新打开清单');
     return false;
   }
 
-  async function doUnfollow(u) {
-    const owner = viewerId;
-    if (!isCurrentViewer(owner)) {
-      S.stopBulk = true;
-      return false;
-    }
-    S.rowStatus[u.id] = { text: '取关中…' };
-    render();
+  async function doUnfollow(u, owner) {
     let r = await callPage('unfollow', { id: u.id });
-    if (!isCurrentViewer(owner)) {
-      S.stopBulk = true;
-      return false;
-    }
+    if (!isCurrentViewer(owner)) return { accountChanged: true };
     if (!r.ok) {
       S.rowStatus[u.id] = { text: `接口失败(${r.error})，改用页面方式…` };
       render();
@@ -1417,11 +1390,8 @@
         .sendMessage({ type: 'unfollowViaTab', id: u.id, screen_name: u.screen_name, origin: location.origin })
         .catch((e) => ({ ok: false, error: String(e) }));
     }
-    if (!isCurrentViewer(owner)) {
-      S.stopBulk = true;
-      return false;
-    }
-    if (r && r.ok) {
+    if (!isCurrentViewer(owner)) return { accountChanged: true };
+    if (r?.ok) {
       await changeAccountState(owner, (st) => {
         delete st.unfollowers[u.id];
         delete st.mutual[u.id];
@@ -1431,49 +1401,143 @@
             follower.following = false;
         st.lastCount = Math.max(0, st.lastCount - 1);
       });
-      S.sel.delete(u.id);
-      delete S.rowStatus[u.id];
-    } else {
-      S.rowStatus[u.id] = { text: '失败：' + ((r && r.error) || '未知错误'), err: true };
     }
-    render();
-    return !!(r && r.ok);
+    return r;
   }
 
-  async function bulkUnfollow() {
-    if (S.scanning || S.tab !== 'nfb') return;
+  async function doFollow(u, owner) {
+    const result = await callPage('follow', { id: u.id, screenName: u.screen_name, viewerId: owner });
+    if (result.accountChanged || !isCurrentViewer(owner)) return { accountChanged: true };
+    if (!result.ok) return result;
+
+    const updated = await changeAccountState(owner, (st) => {
+      const now = Date.now();
+      const { id, requested } = result;
+      const followedBy = result.followedBy ?? true;
+      const sameFollower = (follower) => follower.id === id || follower.id === u.id;
+      const followers = st.followerAccounts || [];
+      if (followedBy) {
+        st.followerFirstSeen[id] ??= st.followerFirstSeen[u.id] ?? u.firstSeenAt ?? now;
+        st.followerAccounts = followers.map((follower) => sameFollower(follower)
+          ? { ...follower, id, following: !requested, followRequestSent: requested }
+          : follower);
+      } else {
+        st.followerAccounts = followers.filter((follower) => !sameFollower(follower));
+      }
+      if (requested) return;
+
+      const { firstSeenAt, ...account } = u;
+      const following = st.followingAccounts || [];
+      const existing = following.find((row) => row.id === id);
+      const user = { ...account, ...existing, id, followedBy, following: true, followRequestSent: false };
+      st.followingAccounts = existing ? following.map((row) => row.id === id ? user : row) : [user, ...following];
+      st.followingFirstSeen[id] ??= now;
+      st.lastCount = st.followingAccounts.length;
+      st.unknown = st.followingAccounts.filter((row) => row.followedBy == null).length;
+      observeFollowback(st, user, now);
+    });
+    return updated ? result : { accountChanged: true };
+  }
+
+  async function bulkChange() {
+    if (S.scanning) return;
     if (S.bulk) {
       S.stopBulk = true;
-      R.bulkBtn.textContent = '正在停止…';
+      updateFoot();
       return;
     }
     if (!isCurrentViewer()) return;
-    const list = selectedAccounts();
-    if (!list.length) return setProg('先勾选要取关的账号');
-    if (!confirm(`确定取关选中的 ${list.length} 个账号？\n每个之间会间隔 ${DELAY_MIN / 1000}-${DELAY_MAX / 1000} 秒，过程中可以随时停止。`))
-      return;
+    const owner = viewerId;
+    const follow = S.tab === 'followback';
+    const action = follow ? '回关' : '取关';
+    const selected = selectedAccounts();
+    if (!selected.length) return setProg(`先勾选要${action}的账号`);
+    if (!confirm(`确定${action}选中的 ${selected.length} 个账号？\n每个之间会间隔 ${DELAY_MIN / 1000}-${DELAY_MAX / 1000} 秒，过程中可以随时停止。`)) return;
+
     S.bulk = true;
     S.stopBulk = false;
-    R.bulkBtn.textContent = '停止取关';
-    updateFoot();
+    hideCard(true);
+    render();
+    try {
+      await withRelationshipWork(owner, 'exclusive', async () => {
+        const st = await load(owner);
+        if (!isCurrentViewer(owner)) return;
+        S.st = st;
+        const candidates = new Map(accountList(S.tab).map((u) => [u.id, u]));
+        const list = selected.map((u) => candidates.get(u.id)).filter(Boolean);
+        if (!list.length) return setProg('所选账号的状态已更新，请重新勾选');
+        await runBulkChange(list, owner, action, follow ? doFollow : doUnfollow);
+      }, '这个账号正在另一个标签页扫描或执行批量操作');
+    } catch {
+      setProg(`${action}已中断，请重新扫描确认最新状态`);
+    } finally {
+      S.bulk = false;
+      render();
+    }
+  }
+
+  async function runBulkChange(list, owner, action, change) {
     let ok = 0;
     let fail = 0;
+    let requested = 0;
+    let unconfirmed = 0;
+    let consecutiveFailures = 0;
+    let reason = '';
     for (let i = 0; i < list.length && !S.stopBulk; i++) {
-      setProg(`取关中 ${i + 1}/${list.length}（成功 ${ok}，失败 ${fail}）`);
-      (await doUnfollow(list[i])) ? ok++ : fail++;
-      if (fail >= 3 && ok === 0) {
-        setProg('连续失败，已暂停。可能被限流，过一会再试');
+      if (!isCurrentViewer(owner)) return;
+      const u = list[i];
+      setProg(`${action}中 ${i + 1}/${list.length} · 成功 ${ok - requested} · 失败 ${fail}`);
+      S.rowStatus[u.id] = { text: `${action}中…` };
+      render();
+      const result = await change(u, owner);
+      if (result?.accountChanged) return setProg(`账号已切换，本次${action}已停止`);
+      if (result?.ok) {
+        ok++;
+        consecutiveFailures = 0;
+        if (result.requested) requested++;
+        S.sel.delete(u.id);
+        delete S.rowStatus[u.id];
+      } else if (result?.unconfirmed) {
+        unconfirmed++;
+        consecutiveFailures = 0;
+        S.sel.delete(u.id);
+        S.rowStatus[u.id] = { text: '待确认，可重新扫描' };
+      } else {
+        fail++;
+        consecutiveFailures++;
+        S.rowStatus[u.id] = { text: '失败：' + (result?.error || '未知错误'), err: true };
+      }
+      render();
+      if (result?.status === 429 || result?.status === 401) {
+        reason = result.status === 429 ? 'X 已限流' : 'X 登录状态已失效';
+        break;
+      }
+      if (consecutiveFailures >= 3 && ok === 0) {
+        reason = '连续失败';
         break;
       }
       if (i < list.length - 1 && !S.stopBulk) await sleep(DELAY_MIN + Math.random() * (DELAY_MAX - DELAY_MIN));
     }
-    if (!(fail >= 3 && ok === 0)) setProg(`取关完成：成功 ${ok}，失败 ${fail}${S.stopBulk ? '（已手动停止）' : ''}`);
-    S.bulk = false;
-    R.bulkBtn.textContent = '取关';
-    render();
+    if (S.stopBulk) reason ||= '手动停止';
+    const remaining = list.length - ok - fail - unconfirmed;
+    const counts = [`成功 ${ok - requested}`, `失败 ${fail}`];
+    if (requested) counts.push(`待对方批准 ${requested}`);
+    if (unconfirmed) counts.push(`待确认 ${unconfirmed}`);
+    if (remaining) counts.push(`未处理 ${remaining}`);
+    setProg(`${action}${reason ? `已停止（${reason}）` : '完成'} · ${counts.join(' · ')}`);
   }
 
   // ---------- 启动 ----------
+  function takeFollowerScanIntent() {
+    try {
+      const raw = sessionStorage.getItem(FOLLOWER_SCAN_KEY);
+      sessionStorage.removeItem(FOLLOWER_SCAN_KEY);
+      const intent = JSON.parse(raw);
+      if (typeof intent?.target === 'string' && /^\/[a-z0-9_]{1,15}\/followers$/i.test(intent.target)) return intent;
+    } catch {}
+    return null;
+  }
+
   async function init() {
     const settings = await Promise.resolve().then(() => chrome.runtime.sendMessage({ type: 'xmfBackgroundScanSettings' })).catch(() => null);
     if (settings?.ok && settings.job) {
@@ -1481,6 +1545,7 @@
       await runScanWorker(settings).catch(() => {});
       return;
     }
+    const intent = takeFollowerScanIntent();
     for (let i = 0; i < 40 && !getViewerId(); i++) await sleep(500);
     if (!(await syncViewer())) return;
 
@@ -1491,7 +1556,7 @@
           placeDock(typeof xmf_dock_y === 'number' ? xmf_dock_y * window.innerHeight : null)
         );
       }
-      togglePanel(true);
+      return togglePanel(true);
     };
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg?.type === 'xFollowListOpen') {
@@ -1520,7 +1585,17 @@
       history.replaceState(history.state, '', url);
       openPanel();
     }
-
+    if (intent?.id === viewerId && isOnListPage(intent.target)) {
+      setTab('followback');
+      if ([...R.sort.options].some((option) => option.value === intent.sort)) R.sort.value = S.sort = intent.sort;
+      if (typeof intent.query === 'string') {
+        R.query.value = intent.query;
+        S.q = intent.query.trim().replace(/^@/, '').toLowerCase();
+      }
+      if (Array.isArray(intent.selection)) S.sel = new Set(intent.selection);
+      await openPanel();
+      await startScan(intent);
+    }
   }
   init();
 })();

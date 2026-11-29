@@ -2,7 +2,7 @@
 // 1. 快速模式：直接调用 X 网页版的 Following / Followers 接口翻页读取
 //    接口编号从页面请求或 X 自己的代码里查找
 // 2. 兜底模式：在对应列表页自动滚动，读取 X 自己加载的数据
-// 3. 调用 X 的取关接口
+// 3. 执行已确认的回关和取关
 (() => {
   if (window.__xFollowListInjected) return;
   window.__xFollowListInjected = true;
@@ -33,6 +33,7 @@
   const getCookie = (k) => (document.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]+)')) || [])[1];
   const activeViewer = () => getCookie('twid')?.match(/^"?u(?:%3D|=)(\d+)/i)?.[1] ?? null;
   const ACCOUNT_CHANGED = new Error('账号已切换');
+  const SCAN_PAGE_CHANGED = new Error('已离开关注者页');
   function checkScanViewer(viewerId) {
     if (activeViewer() !== viewerId) throw ACCOUNT_CHANGED;
   }
@@ -157,6 +158,7 @@
       followers,
       followedBy: fb === undefined || fb === null ? null : !!fb,
       following: typeof following === 'boolean' ? following : null,
+      followRequestSent: RP.follow_request_sent ?? L.follow_request_sent,
       // 账号状态：X 给受限账号打的标记（主页会显示「此账号暂时受限」），以及对方当前关注了多少人
       interstitial: (r.profile_metadata && r.profile_metadata.profile_interstitial_type) || '',
       followingCount: typeof RC.following === 'number' ? RC.following : null,
@@ -422,6 +424,10 @@
       const button = row.querySelector('button[aria-label]');
       const action = button?.getAttribute('aria-label')?.trim() || '';
       const buttonText = button?.textContent.trim() || '';
+      const requested = /^(?:Cancel (?:the )?follow request\b|取消[对對]\s*@[a-z0-9_]+\s*的(?:关注请求|關注請求))/i.test(action) ||
+        /^(?:Requested|已请求|已請求)$/i.test(buttonText);
+      const following = /^(?:Unfollow|取消关注|取消關注)\s+@/i.test(action) || /^(?:Following|正在关注|正在關注)$/i.test(buttonText) ? true
+        : /^(?:Follow(?: back)?|关注|關注|回关|回關)\s+@/i.test(action) || /^(?:Follow(?: back)?|关注|關注|回关|回關)$/i.test(buttonText) ? false : null;
       const user = {
         id: 'handle:' + key,
         screen_name: handle,
@@ -430,15 +436,15 @@
         followers: null,
         blue: !!row.querySelector('[aria-label="Verified account" i], [aria-label="认证账号"], [aria-label="認證帳號"]'),
         followedBy: true,
-        following: /^(?:Unfollow|取消关注|取消關注)\s+@/i.test(action) || /^(?:Following|正在关注|正在關注)$/i.test(buttonText) ? true
-          : /^(?:Follow(?: back)?|关注|關注|回关|回關)\s+@/i.test(action) || /^(?:Follow(?: back)?|关注|關注|回关|回關)$/i.test(buttonText) ? false : null,
+        following: requested ? false : following,
+        followRequestSent: requested || (following === null ? undefined : false),
       };
       map.set(user.id, user);
       byHandle.add(key);
     }
   }
 
-  async function scrollRenderedFollowers(viewerId, map, progress) {
+  async function scrollRenderedFollowers(map, progress, checkContext) {
     const list = renderedFollowerRows()[0]?.closest('ul');
     let scroller = document.scrollingElement || document.documentElement;
     for (let ancestor = list?.parentElement; ancestor && ancestor !== document.body; ancestor = ancestor.parentElement) {
@@ -452,7 +458,7 @@
     await nap(300);
     let idle = 0;
     while (!stopFlag && idle < 4) {
-      checkScanViewer(viewerId);
+      checkContext();
       const previousCount = map.size;
       readRenderedFollowers(map, seenHandles);
       progress('正在读取 X 页面上的关注者…');
@@ -466,7 +472,7 @@
     return { endReached: false, rendered: true };
   }
 
-  async function scrollScan(operation, viewerId, map, progress) {
+  async function scrollScan(operation, viewerId, map, progress, checkContext) {
     const followers = operation.name === 'Followers';
     const list = nativeList(operation, viewerId);
     const fastIds = new Set(map.keys());
@@ -489,13 +495,13 @@
       return changes;
     }
     while (!stopFlag) {
-      checkScanViewer(viewerId);
+      checkContext();
       if (followers && list.complete) {
         progress('滚动读取中…', mergeScrollResults());
         break;
       }
       if (followers && renderedFollowerRows().length)
-        return scrollRenderedFollowers(viewerId, map, progress);
+        return scrollRenderedFollowers(map, progress, checkContext);
       if (Date.now() < operation.rateLimitedUntil) {
         progress('被 X 限流，稍后自动继续…', mergeScrollResults());
         await nap(2000);
@@ -530,7 +536,7 @@
     return { endReached: followers ? list.complete : list.empty };
   }
 
-  async function scan({ viewerId, reqId, allowScroll, nativeOnly, expectTotal, expectFollowerUsers, scanToken, direction }) {
+  async function scan({ viewerId, reqId, allowScroll, nativeOnly, listPath, expectTotal, expectFollowerUsers, scanToken, direction }) {
     if (scanning) return post('scanDone', { reqId, error: '已在扫描中' });
     scanning = true;
     stopFlag = false;
@@ -544,8 +550,13 @@
     let mode = 'fast';
     let fastErr = null;
     let endReached = false;
-    try {
+    const checkContext = () => {
       checkScanViewer(viewerId);
+      if (listPath && location.pathname.replace(/\/$/, '').toLowerCase() !== listPath.toLowerCase())
+        throw SCAN_PAGE_CHANGED;
+    };
+    try {
+      checkContext();
       if (allowScroll && (nativeOnly || direction === 'followers' && renderedFollowerRows().length)) {
         mode = 'scroll';
       } else {
@@ -564,14 +575,16 @@
       }
       if (mode === 'scroll') {
         progress('正在读取 X 的名单页面…');
-        const result = await scrollScan(operation, viewerId, map, progress);
+        const result = await scrollScan(operation, viewerId, map, progress, checkContext);
         endReached = result.endReached;
         if (result.rendered) mode = 'rendered';
       }
-      checkScanViewer(viewerId);
+      checkContext();
       post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: endReached && !stopFlag, aborted: stopFlag });
     } catch (err) {
       if (err === ACCOUNT_CHANGED) return post('scanDone', { reqId, accountChanged: true });
+      if (err === SCAN_PAGE_CHANGED)
+        return post('scanDone', { reqId, users: [...map.values()], mode, pageChanged: true, endReached: false, aborted: true });
       post('scanDone', { reqId, users: [...map.values()], mode, fastErr, endReached: false, aborted: stopFlag, error: '读取列表失败' });
     } finally {
       scanning = false;
@@ -579,21 +592,24 @@
     }
   }
 
-  // ---------- 取关 ----------
+  // ---------- 取关与回关 ----------
+  async function requestFriendship(operation, target, signal) {
+    const res = await origFetch(`${location.origin}/i/api/1.1/friendships/${operation}.json`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { ...apiHeaders(), 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(target).toString(),
+      signal,
+    });
+    const body = await res.json().catch(() => null);
+    return { res, body };
+  }
+
   async function unfollow(id) {
     const ct0 = getCookie('ct0');
     if (!ct0) return { ok: false, error: '未登录（缺少 ct0）' };
     try {
-      const res = await origFetch(location.origin + '/i/api/1.1/friendships/destroy.json', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { ...apiHeaders(), 'content-type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ user_id: id }).toString(),
-      });
-      let body = null;
-      try {
-        body = await res.json();
-      } catch {}
+      const { res, body } = await requestFriendship('destroy', { user_id: id });
       if (res.ok && body && (body.id_str === id || body.screen_name)) return { ok: true };
       const msg = body && body.errors && body.errors[0] && body.errors[0].message;
       return { ok: false, status: res.status, error: msg || 'HTTP ' + res.status };
@@ -602,30 +618,70 @@
     }
   }
 
+  async function follow(id, screenName, viewerId) {
+    if (!viewerId || activeViewer() !== viewerId) return { accountChanged: true };
+    if (!getCookie('ct0')) return { ok: false, status: 401, error: 'X 登录状态已失效' };
+    const byId = /^\d+$/.test(id);
+    if (byId ? id === viewerId : !/^[a-z0-9_]{1,15}$/i.test(screenName) || id !== `handle:${screenName.toLowerCase()}`)
+      return { ok: false, error: '无法确认所选账号' };
+    const target = byId ? { user_id: id } : { screen_name: screenName };
+    const matches = (userId, handle) => typeof userId === 'string' && /^\d+$/.test(userId) &&
+      (byId ? userId === id : typeof handle === 'string' && handle.toLowerCase() === screenName.toLowerCase());
+    try {
+      const { res, body } = await requestFriendship('create', target, AbortSignal.timeout(20000));
+      if (activeViewer() !== viewerId) return { accountChanged: true };
+      const error = body?.errors?.[0];
+      if (!res.ok || error) {
+        const status = error?.code === 88 || error?.code === 161 ? 429 : res.status;
+        return { ok: false, status, error: error?.message || `HTTP ${status}` };
+      }
+      const followedBy = typeof body?.followed_by === 'boolean' ? body.followed_by : undefined;
+      if (matches(body?.id_str, body?.screen_name)) {
+        // 请求已被接受时，关系字段可能仍是旧值。受保护账号需要对方批准。
+        const requested = body.following !== true && (body.follow_request_sent === true || body.protected === true);
+        if (body.following === true || requested || body.protected === false)
+          return { ok: true, id: body.id_str, requested, followedBy };
+      }
+
+      // 关系不明确时只读取资料核对，避免重复提交关注请求。
+      const profile = await userProfile(screenName, AbortSignal.timeout(8000));
+      if (activeViewer() !== viewerId) return { accountChanged: true };
+      const user = profile.user;
+      if (user && matches(user.id, user.screen_name)) {
+        const requested = user.following !== true && user.followRequestSent === true;
+        if (user.following === true || requested) return { ok: true, id: user.id, requested };
+      }
+      return { ok: false, unconfirmed: true };
+    } catch (e) {
+      if (activeViewer() !== viewerId) return { accountChanged: true };
+      return e.name === 'TimeoutError' ? { ok: false, unconfirmed: true } : { ok: false, error: '无法完成 X 回关请求' };
+    }
+  }
+
   // ---------- 悬停卡片：没存简介的账号，读一次他的资料（和打开 X 个人主页时用同一个接口） ----------
   const PROFILE_QID_KEY = 'x_follow_list_qid_userbyscreenname';
-  async function profileQid(fresh) {
+  async function profileQid(fresh, signal) {
     if (!fresh)
       try {
         const c = localStorage.getItem(PROFILE_QID_KEY);
         if (c) return c;
       } catch {}
-    const q = await discoverQid('UserByScreenName');
+    const q = await discoverQid('UserByScreenName', signal);
     if (q)
       try {
         localStorage.setItem(PROFILE_QID_KEY, q);
       } catch {}
     return q;
   }
-  async function userProfile(screenName) {
+  async function userProfile(screenName, signal) {
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const qid = await profileQid(attempt > 0);
+        const qid = await profileQid(attempt > 0, signal);
         if (!qid) return { ok: false, error: '找不到资料接口' };
         const url =
           location.origin + '/i/api/graphql/' + qid + '/UserByScreenName?variables=' +
           encodeURIComponent(JSON.stringify({ screen_name: screenName })) + '&features=%7B%7D';
-        const res = await origFetch(url, { credentials: 'include', headers: apiHeaders() });
+        const res = await origFetch(url, { credentials: 'include', headers: apiHeaders(), signal, cache: signal ? 'no-store' : 'default' });
         if (res.status === 400 || res.status === 404) continue; // 接口编号过期，重新找一次
         if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
         const j = await res.json();
@@ -667,6 +723,7 @@
       scanController?.abort();
     }
     else if (d.type === 'unfollow') unfollow(String(d.id)).then((r) => post('unfollowResult', { reqId: d.reqId, ...r }));
+    else if (d.type === 'follow') follow(String(d.id), String(d.screenName), d.viewerId).then((r) => post('followResult', { reqId: d.reqId, ...r }));
     else if (d.type === 'userProfile') userProfile(String(d.screenName)).then((r) => post('userProfileResult', { reqId: d.reqId, ...r }));
     else if (d.type === 'knownFollowers') knownFollowers(String(d.id)).then((r) => post('knownFollowersResult', { reqId: d.reqId, ...r }));
   });
