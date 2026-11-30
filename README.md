@@ -1,6 +1,6 @@
 # X 关注清单（本地版）
 
-本地版使用橙黄色勾选图标，可以与上游商店版同时安装。 [上游互关检测助手 for X](https://chromewebstore.google.com/detail/daijmhpcfmlgjmohmdjacdbcdedacmfo)
+本地版基于「互关检测助手 for X」开发，使用橙黄色勾选图标，可以与上游商店版同时安装。 [上游仓库](https://github.com/lonly2010/x-mutual-checker) · [上游商店版](https://chromewebstore.google.com/detail/daijmhpcfmlgjmohmdjacdbcdedacmfo)
 
 > 非 X（Twitter）官方产品，与 X Corp. 无关。
 
@@ -69,7 +69,7 @@ X 的规则禁止短时间内大量、机械地关注或取关（官方叫 *aggr
 - 红色数字角标：取关了你的人数
 - 扫描时外圈显示进度
 
-**扫描速度**取决于每页返回人数和请求耗时。一次完整扫描读取了 5,122 个关注账号，耗时约 76 秒。本地版按当前响应的游标依次读取下一页。 [扫描实测与取舍](docs/following-scan-benchmark.md)
+「未回关我」按 X 返回的分页游标依次读取关注名单。
 
 扫描期间可以按当前列表勾选。部分扫描保留未读到的旧记录并显示进度状态。「未回关我」的直接读取失败时，通过临时后台页面滚动读取。「待我回关」在当前 X 关注者页滚动。
 
