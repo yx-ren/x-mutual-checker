@@ -40,7 +40,3 @@
 ## 删除数据
 
 在浏览器的扩展管理页卸载本插件，本地保存的所有数据会随之删除。
-
-## 联系方式
-
-如有问题，请在 GitHub 提交 Issue：https://github.com/lonly2010/x-mutual-checker/issues
